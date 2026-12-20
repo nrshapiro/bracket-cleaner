@@ -1,0 +1,591 @@
+"""
+core.py -- Bracket Cleaner core logic.
+
+Scans a folder of RAW photos for exposure-bracket sets (AEB bursts shot as
+a safety precaution, most of which turn out not to be needed), scores
+every frame from its embedded preview, picks the single best-exposed
+frame per set, and writes a reviewable HTML contact sheet plus a
+machine-readable decisions file -- nothing is moved until you explicitly
+apply those decisions.
+
+This module is the shared logic used by both cli.py (the command-line
+tool) and gui.py (the desktop app) -- it has no CLI or GUI dependency of
+its own.
+
+WORKFLOW
+--------
+1. Scan (dry run): for each folder that contains RAW capture files, writes
+   three things into that folder:
+       _bracket_report.html      - a dark-themed contact sheet to eyeball
+       _bracket_decisions.json   - the machine-readable picks behind it
+       _bracket_thumbs/          - the preview JPEGs the report displays
+   Nothing is moved in this step.
+
+2. Review the HTML report. If you disagree with a pick, open
+   _bracket_decisions.json in a text editor and change the "action" field
+   for the frame(s) you want to flip, then re-run step 3. Keep frames
+   belonging to a set with a "merged_file" pointed at "keep" unless you
+   really want to discard that individual frame too.
+
+3. Apply: moves every frame marked "move" into a holding folder (default
+   "_BracketCulls", created alongside the decisions file). Sidecar .xmp
+   files travel with their RAW file automatically.
+
+Scanning a folder tree (recurse=True) treats every subfolder that
+contains RAW files as its own independent shoot: bracket sets are never
+grouped across folders, and each qualifying folder gets its own report,
+decisions file and thumbs. An index page listing every folder scanned is
+also written at the root when there's more than one.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+import rawpy
+from PIL import Image
+
+RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2", ".dng"}
+
+# Filename suffixes that mark a file as a *merged output*, not a raw capture
+# frame -- e.g. "20240616 Thacher XS10.6253-HDR.dng". These are never
+# grouped into bracket sets themselves; they're matched to the set that
+# produced them.
+MERGE_SUFFIX_RE = re.compile(r"-(HDR|Pano|Panorama|Merge|Merged|Stack)\.", re.I)
+
+THUMB_SIZE = (480, 480)
+HIGHLIGHT_THRESH = 250     # 0-255 gray value counted as "blown"
+SHADOW_THRESH = 5          # 0-255 gray value counted as "crushed black"
+
+# A drop to below this fraction of the previous frame's brightness means a
+# new bracket ramp started back-to-back with no real time gap (two AEB
+# bursts fired closer together than --gap).
+BRIGHTNESS_RESET_RATIO = 0.6
+
+# A set counts as needing a manual HDR merge when its keeper had to sit
+# below this fraction of the set's brightest frame to avoid blowing
+# highlights -- i.e. there's real highlight detail above the keeper that a
+# single developed frame can't capture.
+HDR_RATIO_THRESH = 0.5
+
+DEFAULT_GAP_SECONDS = 6.0
+DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
+DEFAULT_HOLDING_FOLDER = "_BracketCulls"
+
+REPORT_HTML_NAME = "_bracket_report.html"
+DECISIONS_JSON_NAME = "_bracket_decisions.json"
+THUMBS_DIR_NAME = "_bracket_thumbs"
+INDEX_HTML_NAME = "_bracket_report_index.html"
+
+ProgressCB = Optional[Callable[[str], None]]
+
+
+@dataclass
+class Frame:
+    path: Path
+    mtime: float
+    sharpness: float = 0.0
+    mean_brightness: float = 0.0
+    clip_hi_pct: float = 0.0
+    clip_lo_pct: float = 0.0
+    thumb_rel: str = ""
+    action: str = "move"          # "keep" or "move" -- default until scored
+    reason: str = ""
+
+
+@dataclass
+class BracketSet:
+    index: int
+    frames: list = field(default_factory=list)
+    merged_file: Optional[Path] = None
+    needs_merge: bool = False
+
+
+@dataclass
+class ScanResult:
+    folder: Path
+    bracket_sets: list = field(default_factory=list)
+    singles: list = field(default_factory=list)
+    n_raw: int = 0
+    n_merges: int = 0
+    html_path: Optional[Path] = None
+    json_path: Optional[Path] = None
+
+    @property
+    def n_hard(self) -> int:
+        return sum(1 for s in self.bracket_sets if s.needs_merge and not s.merged_file)
+
+    @property
+    def n_keep(self) -> int:
+        return sum(1 for s in self.bracket_sets for f in s.frames if f.action == "keep")
+
+    @property
+    def n_move(self) -> int:
+        return sum(1 for s in self.bracket_sets for f in s.frames if f.action == "move")
+
+
+@dataclass
+class ApplyResult:
+    folder: Path
+    moved: int = 0
+    errors: list = field(default_factory=list)   # list[(Path, str)]
+    holding_dir: Optional[Path] = None
+    moved_names: list = field(default_factory=list)
+
+
+@dataclass
+class RunSummary:
+    """Aggregate across every folder touched by one scan or apply run."""
+    scan_results: list = field(default_factory=list)      # list[ScanResult]
+    apply_results: list = field(default_factory=list)      # list[ApplyResult]
+    index_path: Optional[Path] = None
+    log_path: Optional[Path] = None
+
+
+def is_merge_output(path: Path) -> bool:
+    return bool(MERGE_SUFFIX_RE.search(path.name))
+
+
+def find_raw_files(folder: Path):
+    """Split folder's own files (not subfolders) into (raw capture frames,
+    merged-output files)."""
+    raws, merges = [], []
+    for p in sorted(folder.iterdir()):
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in RAW_EXTS:
+            continue
+        if is_merge_output(p):
+            merges.append(p)
+        else:
+            raws.append(p)
+    return raws, merges
+
+
+def discover_shoot_folders(root: Path, recurse: bool) -> list:
+    """Folders to treat as independent shoots: root itself, plus every
+    subfolder (recurse=True) that directly contains at least one RAW file.
+    The holding folder and any thumbs folder are always skipped so a
+    re-scan never tries to treat its own output as a shoot."""
+    root = root.resolve()
+    if not recurse:
+        return [root]
+
+    folders = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.lower().startswith("_bracket") and not d.startswith(".")
+        ]
+        p = Path(dirpath)
+        if any(Path(name).suffix.lower() in RAW_EXTS for name in filenames):
+            folders.append(p)
+    return sorted(folders)
+
+
+def score_frame(path: Path):
+    """Read a RAW file's embedded preview and score it. Returns a bare
+    Frame on read failure (with .reason set), or (Frame, small_PIL_image)
+    on success for thumbnail generation."""
+    f = Frame(path=path, mtime=path.stat().st_mtime)
+    try:
+        with rawpy.imread(str(path)) as raw:
+            thumb = raw.extract_thumb()
+        if thumb.format.name != "JPEG":
+            raise ValueError(f"non-JPEG thumb ({thumb.format.name})")
+        img = Image.open(io.BytesIO(thumb.data)).convert("RGB")
+    except Exception as e:
+        f.reason = f"could not read preview ({e})"
+        return f
+
+    arr = np.array(img)
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+
+    f.sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    f.mean_brightness = float(gray.mean())
+    f.clip_hi_pct = float((gray >= HIGHLIGHT_THRESH).mean() * 100)
+    f.clip_lo_pct = float((gray <= SHADOW_THRESH).mean() * 100)
+
+    small = img.copy()
+    small.thumbnail(THUMB_SIZE)
+    return f, small
+
+
+def group_into_sets(raws, gap_seconds: float):
+    """Group raw frames into bracket sets by capture-time proximity, then
+    split further on a sudden brightness drop -- AEB brackets fired back to
+    back with too little pause to separate by timestamp alone still show a
+    clear ramp reset (dark end of one bracket to dark start of the next)."""
+    frames_sorted = sorted(raws, key=lambda fr: fr.mtime)
+    time_runs, current = [], []
+    for fr in frames_sorted:
+        if current and (fr.mtime - current[-1].mtime) > gap_seconds:
+            time_runs.append(current)
+            current = []
+        current.append(fr)
+    if current:
+        time_runs.append(current)
+
+    sets = []
+    for run in time_runs:
+        sub, cur = [], [run[0]]
+        for prev, fr in zip(run, run[1:]):
+            if prev.mean_brightness > 0 and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO:
+                sub.append(cur)
+                cur = []
+            cur.append(fr)
+        sub.append(cur)
+        sets.extend(sub)
+    return sets
+
+
+def choose_keeper(frames, recoverable_clip_pct: float):
+    """Pick the best-exposed frame: the BRIGHTEST frame whose clipped-
+    highlight area still stays within recoverable_clip_pct -- i.e. push
+    exposure as far right as the clipping budget allows (ETTR), rather than
+    stopping at whichever frame has literally the least clipping. A whole
+    bracket can sit well under the budget (e.g. 0.0%..0.5% clipped across
+    all frames) -- in that case this picks the brightest frame outright,
+    not just one step off the floor.
+
+    If every frame in the set exceeds the budget (a genuinely high-contrast
+    scene), falls back to whichever frame clips least -- the floor is the
+    best available answer there."""
+    within_budget = [fr for fr in frames if fr.clip_hi_pct <= recoverable_clip_pct]
+    if within_budget:
+        return max(within_budget, key=lambda fr: fr.mean_brightness)
+    return min(frames, key=lambda fr: fr.clip_hi_pct)
+
+
+def scan_folder(
+    folder: Path,
+    gap_seconds: float = DEFAULT_GAP_SECONDS,
+    recoverable_clip_pct: float = DEFAULT_RECOVERABLE_CLIP_PCT,
+    progress_cb: ProgressCB = None,
+) -> ScanResult:
+    """Scan one folder (not its subfolders) for bracket sets, score every
+    frame, pick a keeper per set, and write the report/decisions/thumbs
+    into that folder. Returns the ScanResult even if nothing was found
+    (n_raw == 0) -- callers decide whether that's worth reporting."""
+    folder = folder.resolve()
+    raws, merges = find_raw_files(folder)
+    result = ScanResult(folder=folder, n_raw=len(raws), n_merges=len(merges))
+    if not raws:
+        return result
+
+    if progress_cb:
+        progress_cb(f"{folder}: scoring {len(raws)} frame(s)...")
+
+    thumbs_dir = folder / THUMBS_DIR_NAME
+    thumbs_dir.mkdir(exist_ok=True)
+    scored = []
+    for p in raws:
+        scored_result = score_frame(p)
+        if isinstance(scored_result, tuple):
+            fr, small_img = scored_result
+            thumb_name = f"{p.stem}.jpg"
+            small_img.save(thumbs_dir / thumb_name, quality=85)
+            fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
+        else:
+            fr = scored_result
+        scored.append(fr)
+
+    groups = group_into_sets(scored, gap_seconds)
+
+    bracket_sets, singles = [], []
+    set_idx = 0
+    for g in groups:
+        if len(g) < 2:
+            singles.extend(g)
+            continue
+        set_idx += 1
+        bset = BracketSet(index=set_idx, frames=g)
+
+        # does a merged output exist whose frame number matches any frame
+        # in this set?
+        for m in merges:
+            num_match = re.search(r"\.(\d+)[\.-]", m.name)
+            if num_match:
+                num = num_match.group(1)
+                if any(num in fr.path.name for fr in g):
+                    bset.merged_file = m
+                    break
+
+        keeper = choose_keeper(g, recoverable_clip_pct)
+        for fr in g:
+            fr.action = "keep" if fr is keeper else "move"
+
+        brightest_val = max(fr.mean_brightness for fr in g)
+        bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
+        bracket_sets.append(bset)
+
+    for fr in singles:
+        fr.action = "keep"
+
+    result.bracket_sets = bracket_sets
+    result.singles = singles
+    result.html_path = folder / REPORT_HTML_NAME
+    result.json_path = folder / DECISIONS_JSON_NAME
+    build_report(result)
+    if progress_cb:
+        progress_cb(
+            f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} single file(s) left alone"
+        )
+    return result
+
+
+def build_report(result: ScanResult) -> None:
+    """Write _bracket_report.html and _bracket_decisions.json for one
+    already-scanned ScanResult."""
+    folder = result.folder
+    sets = result.bracket_sets
+    singles = result.singles
+
+    decisions = {"_comment": (
+        "Edit \"action\" to \"keep\" or \"move\" for any frame you want to "
+        "flip, then re-apply. Do not edit set numbers or paths."
+    ), "sets": []}
+
+    rows_html = []
+    for bset in sets:
+        set_rows = []
+        for fr in bset.frames:
+            set_rows.append({
+                "path": str(fr.path.name),
+                "action": fr.action,
+                "clip_hi_pct": round(fr.clip_hi_pct, 2),
+                "clip_lo_pct": round(fr.clip_lo_pct, 2),
+                "mean_brightness": round(fr.mean_brightness, 1),
+                "sharpness": round(fr.sharpness, 1),
+                "reason": fr.reason,
+            })
+        decisions["sets"].append({
+            "set": bset.index,
+            "merged_file": str(bset.merged_file.name) if bset.merged_file else None,
+            "needs_manual_hdr_merge": bset.needs_merge,
+            "frames": set_rows,
+        })
+
+        thumbs_html = ""
+        for fr in bset.frames:
+            border = "#2e7d32" if fr.action == "keep" else "#999"
+            label = "KEEP" if fr.action == "keep" else "move \u2192 holding"
+            thumbs_html += f"""
+            <div class="frame">
+              <img src="{fr.thumb_rel}" style="border:4px solid {border}">
+              <div class="label" style="color:{border}">{label}</div>
+              <div class="meta">{fr.path.name}<br>
+                clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
+                brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
+              </div>
+            </div>"""
+
+        merged_note = (
+            f'<div class="merged-note">Merged output already exists: '
+            f'<b>{bset.merged_file.name}</b> (kept alongside the best individual frame)</div>'
+            if bset.merged_file else ""
+        )
+        hard_note = (
+            '<div class="hard-note">High dynamic range \u2014 the kept frame sits well below this '
+            'set\u2019s brightest exposure to avoid blowing highlights. Real detail likely exists up '
+            'there that this single frame can\u2019t capture; consider a manual HDR merge for this set.</div>'
+            if (bset.needs_merge and not bset.merged_file) else ""
+        )
+        blur_note = (
+            '<div class="blur-note">Sharpness numbers aren\'t directly '
+            'comparable across frames at different exposures (darker frames '
+            'always read "less sharp") \u2014 judge focus by eye from the '
+            'thumbnails, not from the sharpness number alone.</div>'
+        )
+
+        rows_html.append(f"""
+        <div class="bracket-set">
+          <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
+          {merged_note}
+          {hard_note}
+          {blur_note}
+          <div class="frames">{thumbs_html}</div>
+        </div>""")
+
+    singles_html = ""
+    if singles:
+        names = "".join(f"<li>{fr.path.name}</li>" for fr in singles)
+        singles_html = f"""
+        <div class="singles">
+          <h3>Not part of any bracket ({len(singles)} files, untouched)</h3>
+          <ul>{names}</ul>
+        </div>"""
+
+    n_sets = len(sets)
+    n_hard = result.n_hard
+
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Bracket cleanup report</title>
+<style>
+body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background:#111; color:#eee; margin:2em; }}
+h1 {{ font-size: 1.4em; }}
+.summary {{ background:#1d1d1d; padding:1em; border-radius:8px; margin-bottom:2em; }}
+.bracket-set {{ background:#1a1a1a; border-radius:8px; padding:1em; margin-bottom:1.5em; }}
+.frames {{ display:flex; flex-wrap:wrap; gap:1em; }}
+.frame {{ text-align:center; width:220px; }}
+.frame img {{ max-width:210px; border-radius:4px; }}
+.label {{ font-weight:bold; margin-top:.3em; }}
+.meta {{ font-size:.8em; color:#aaa; margin-top:.2em; }}
+.merged-note {{ background:#13324a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.hard-note {{ background:#4a1313; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.blur-note {{ background:#4a3413; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
+.singles ul {{ columns:3; font-size:.85em; }}
+</style></head>
+<body>
+<h1>Bracket cleanup report &mdash; {folder}</h1>
+<div class="summary">
+  {n_sets} bracket set(s) found &middot; {result.n_keep} frame(s) to keep &middot;
+  {result.n_move} frame(s) proposed for the holding folder &middot;
+  {len(singles)} single (non-bracket) file(s) left untouched
+  {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
+  <br><br>
+  Nothing has been moved yet. Review below, edit <code>{DECISIONS_JSON_NAME}</code>
+  if you want to flip any pick, then apply.
+</div>
+{''.join(rows_html)}
+{singles_html}
+</body></html>"""
+
+    result.html_path.write_text(html, encoding="utf-8")
+    result.json_path.write_text(json.dumps(decisions, indent=2), encoding="utf-8")
+
+
+def write_index(root: Path, scan_results: list) -> Optional[Path]:
+    """Write a top-level index page linking to every per-folder report
+    found under root, when there's more than one. Returns the index path,
+    or None if there was nothing (0 or 1 folder with raw files) to index."""
+    with_sets = [r for r in scan_results if r.n_raw > 0]
+    if len(with_sets) < 2:
+        return None
+
+    rows = []
+    for r in sorted(with_sets, key=lambda r: str(r.folder)):
+        rel = os.path.relpath(r.html_path, root)
+        hard = f' &middot; <b style="color:#e57373">{r.n_hard} hard</b>' if r.n_hard else ""
+        rows.append(
+            f'<tr><td><a href="{rel}">{r.folder.relative_to(root) if r.folder != root else "."}</a></td>'
+            f'<td>{len(r.bracket_sets)} set(s)</td><td>{len(r.singles)} single(s)</td>'
+            f'<td>{r.n_move} to move{hard}</td></tr>'
+        )
+
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Bracket cleanup -- all folders</title>
+<style>
+body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background:#111; color:#eee; margin:2em; }}
+table {{ border-collapse: collapse; width: 100%; }}
+td, th {{ padding: .5em 1em; text-align: left; border-bottom: 1px solid #333; }}
+a {{ color: #80cbc4; }}
+</style></head>
+<body>
+<h1>Bracket cleanup &mdash; {root}</h1>
+<p>{len(with_sets)} folder(s) with bracket activity.</p>
+<table>
+<tr><th>Folder</th><th>Bracket sets</th><th>Singles</th><th>Proposed moves</th></tr>
+{''.join(rows)}
+</table>
+</body></html>"""
+
+    index_path = root / INDEX_HTML_NAME
+    index_path.write_text(html, encoding="utf-8")
+    return index_path
+
+
+def apply_folder(
+    folder: Path,
+    holding_name: str = DEFAULT_HOLDING_FOLDER,
+    progress_cb: ProgressCB = None,
+) -> Optional[ApplyResult]:
+    """Apply one folder's _bracket_decisions.json. Returns None if that
+    folder has no decisions file (nothing to apply there)."""
+    decisions_path = folder / DECISIONS_JSON_NAME
+    if not decisions_path.exists():
+        return None
+
+    decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
+    holding = folder / holding_name
+    result = ApplyResult(folder=folder)
+
+    for bset in decisions["sets"]:
+        for fr in bset["frames"]:
+            if fr["action"] != "move":
+                continue
+            src = folder / fr["path"]
+            if not src.exists():
+                result.errors.append((src, "missing, skipped"))
+                continue
+            holding.mkdir(exist_ok=True)
+            targets = [src]
+            sidecar = src.with_suffix(".xmp")
+            if sidecar.exists():
+                targets.append(sidecar)
+            for t in targets:
+                dest = holding / t.name
+                try:
+                    shutil.move(str(t), str(dest))
+                    result.moved += 1
+                    result.moved_names.append(t.name)
+                    if progress_cb:
+                        progress_cb(f"Moved: {t.name} -> {dest}")
+                except OSError as e:
+                    result.errors.append((t, str(e)))
+
+    if result.moved:
+        result.holding_dir = holding
+    return result
+
+
+def discover_decision_folders(root: Path, recurse: bool) -> list:
+    """Folders under root that have a _bracket_decisions.json waiting to
+    be applied."""
+    root = root.resolve()
+    if not recurse:
+        return [root] if (root / DECISIONS_JSON_NAME).exists() else []
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.lower().startswith("_bracket") and not d.startswith(".")
+        ]
+        if DECISIONS_JSON_NAME in filenames:
+            found.append(Path(dirpath))
+    return sorted(found)
+
+
+def write_apply_log_csv(root: Path, apply_results: list) -> Optional[Path]:
+    """Write one combined CSV log of everything moved across every folder
+    in this apply run. Returns the log path, or None if nothing moved."""
+    entries = []
+    for r in apply_results:
+        for name in r.moved_names:
+            entries.append({
+                "folder": str(r.folder),
+                "file": name,
+                "holding_folder": str(r.holding_dir) if r.holding_dir else "",
+            })
+    if not entries:
+        return None
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = root / f"_bracket_apply_log_{timestamp}.csv"
+    with open(log_path, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["folder", "file", "holding_folder"])
+        writer.writeheader()
+        writer.writerows(entries)
+    return log_path

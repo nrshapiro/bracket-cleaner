@@ -1,0 +1,386 @@
+"""
+gui.py -- desktop app for Bracket Cleaner (PyQt6).
+
+Thin wrapper around core.py: lets you pick a folder (optionally recursing
+into subfolders), scan it to build a reviewable HTML report, open that
+report, and then apply the moves -- all with the work done on a
+background thread so the window stays responsive.
+"""
+
+from __future__ import annotations
+
+import importlib.resources
+import subprocess
+import sys
+import traceback
+import webbrowser
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QTextEdit, QVBoxLayout, QWidget,
+)
+
+from . import __version__, config, core
+
+
+def _app_icon() -> QIcon:
+    # importlib.resources (not a plain relative path) so this finds the
+    # bundled icon both running from source and inside the PyInstaller
+    # exe, where "assets/" is unpacked under a temp _MEIPASS folder -- see
+    # build.yml's --add-data for how it gets bundled there.
+    icon_path = importlib.resources.files("bracket_cleaner") / "assets" / "icon.ico"
+    with importlib.resources.as_file(icon_path) as p:
+        return QIcon(str(p))
+
+
+class ScanWorker(QObject):
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list, object)   # list[core.ScanResult], index_path or None
+    failed = pyqtSignal(str)
+
+    def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float):
+        super().__init__()
+        self.folder = folder
+        self.recurse = recurse
+        self.gap = gap
+        self.recoverable_clip = recoverable_clip
+
+    def run(self):
+        try:
+            shoot_folders = core.discover_shoot_folders(self.folder, self.recurse)
+            if not shoot_folders:
+                self.progress.emit("No RAW capture files found.")
+                self.finished.emit([], None)
+                return
+            results = []
+            for f in shoot_folders:
+                r = core.scan_folder(f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit)
+                if r.n_raw:
+                    results.append(r)
+            index_path = core.write_index(self.folder, results) if results else None
+            self.finished.emit(results, index_path)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class ApplyWorker(QObject):
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list, object)   # list[core.ApplyResult], log_path or None
+    failed = pyqtSignal(str)
+
+    def __init__(self, folder: Path, recurse: bool, holding_folder: str):
+        super().__init__()
+        self.folder = folder
+        self.recurse = recurse
+        self.holding_folder = holding_folder
+
+    def run(self):
+        try:
+            decision_folders = core.discover_decision_folders(self.folder, self.recurse)
+            if not decision_folders:
+                self.progress.emit("Nothing to apply -- scan first.")
+                self.finished.emit([], None)
+                return
+            results = []
+            for f in decision_folders:
+                r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit)
+                if r is not None:
+                    results.append(r)
+            log_path = core.write_apply_log_csv(self.folder, results)
+            self.finished.emit(results, log_path)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"Bracket Cleaner v{__version__}")
+        self.setWindowIcon(_app_icon())
+        self.resize(680, 560)
+
+        title_row = QHBoxLayout()
+        title_label = QLabel("Bracket Cleaner")
+        title_label.setStyleSheet("font-weight: bold; font-size: 14pt;")
+        version_label = QPushButton(f"v{__version__}")
+        version_label.setFlat(True)
+        version_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        version_label.clicked.connect(self.show_about)
+        title_row.addWidget(title_label)
+        title_row.addStretch()
+        title_row.addWidget(version_label)
+
+        blurb = QLabel(
+            "Finds exposure-bracket sets (AEB bursts) in a folder of RAW photos, "
+            "picks the best-exposed frame from each, and writes a contact-sheet "
+            "report for you to review. Nothing moves until you click Apply Moves, "
+            "and the rest go to a holding folder -- never deleted outright."
+        )
+        blurb.setWordWrap(True)
+
+        last = config.load_config()
+
+        self.source_edit = QLineEdit(last.get("source", ""))
+        self.source_edit.setPlaceholderText("Folder to scan...")
+        source_browse = QPushButton("Browse...")
+        source_browse.clicked.connect(self.browse_source)
+        source_row = QHBoxLayout()
+        source_row.addWidget(self.source_edit)
+        source_row.addWidget(source_browse)
+
+        self.recurse_cb = QCheckBox("Include subfolders (each treated as its own shoot)")
+        self.recurse_cb.setChecked(bool(last.get("recurse", False)))
+
+        settings_row = QHBoxLayout()
+        settings_row.addWidget(QLabel("Bracket gap (sec):"))
+        self.gap_spin = QDoubleSpinBox()
+        self.gap_spin.setRange(1.0, 60.0)
+        self.gap_spin.setValue(float(last.get("gap", core.DEFAULT_GAP_SECONDS)))
+        settings_row.addWidget(self.gap_spin)
+        settings_row.addSpacing(20)
+        settings_row.addWidget(QLabel("Recoverable clip (%):"))
+        self.clip_spin = QDoubleSpinBox()
+        self.clip_spin.setRange(0.0, 100.0)
+        self.clip_spin.setValue(float(last.get("recoverable_clip", core.DEFAULT_RECOVERABLE_CLIP_PCT)))
+        settings_row.addWidget(self.clip_spin)
+        settings_row.addSpacing(20)
+        settings_row.addWidget(QLabel("Holding folder:"))
+        self.holding_edit = QLineEdit(last.get("holding_folder", core.DEFAULT_HOLDING_FOLDER))
+        settings_row.addWidget(self.holding_edit)
+        settings_row.addStretch()
+
+        self.scan_btn = QPushButton("Scan (build report)")
+        self.scan_btn.clicked.connect(self.start_scan)
+        self.open_report_btn = QPushButton("Open Report")
+        self.open_report_btn.setEnabled(False)
+        self.open_report_btn.clicked.connect(self.open_report)
+        self.apply_btn = QPushButton("Apply Moves")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self.start_apply)
+
+        # Only shown after an apply run that moved files or hit errors --
+        # lets you jump straight to the CSV log. Opened with Notepad
+        # specifically rather than the file's own default handler, since
+        # Windows usually associates .csv with Excel, not a text editor.
+        self.open_log_btn = QPushButton("Open Log")
+        self.open_log_btn.setVisible(False)
+        self.open_log_btn.clicked.connect(self.open_log_in_editor)
+        self._last_log_path: Path | None = None
+
+        run_row = QHBoxLayout()
+        run_row.addWidget(self.scan_btn)
+        run_row.addWidget(self.open_report_btn)
+        run_row.addWidget(self.apply_btn)
+        run_row.addWidget(self.open_log_btn)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)  # indeterminate while running
+        self.progress_bar.setVisible(False)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+
+        layout = QVBoxLayout()
+        layout.addLayout(title_row)
+        layout.addWidget(blurb)
+        layout.addWidget(QLabel("Folder to scan:"))
+        layout.addLayout(source_row)
+        layout.addWidget(self.recurse_cb)
+        layout.addLayout(settings_row)
+        layout.addLayout(run_row)
+        layout.addWidget(self.progress_bar)
+        layout.addWidget(QLabel("Log:"))
+        layout.addWidget(self.log)
+
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+        self.thread: QThread | None = None
+        self.worker = None
+        self._index_path: Path | None = None
+        self._single_report_path: Path | None = None
+
+    def show_about(self):
+        QMessageBox.information(
+            self, "About Bracket Cleaner",
+            f"Bracket Cleaner v{__version__}\n\n"
+            "Detects exposure-bracket sets, picks the best-exposed frame from "
+            "each, and writes a contact-sheet report to review before anything "
+            "is moved. Non-keepers go to a holding folder; nothing is deleted."
+        )
+
+    def browse_source(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose folder to scan")
+        if folder:
+            self.source_edit.setText(folder)
+
+    def _current_settings(self):
+        folder = Path(self.source_edit.text().strip())
+        recurse = self.recurse_cb.isChecked()
+        gap = self.gap_spin.value()
+        clip = self.clip_spin.value()
+        holding = self.holding_edit.text().strip() or core.DEFAULT_HOLDING_FOLDER
+        return folder, recurse, gap, clip, holding
+
+    def _save_settings(self, folder, recurse, gap, clip, holding):
+        config.save_config(
+            source=str(folder), recurse=recurse, gap=gap,
+            recoverable_clip=clip, holding_folder=holding,
+        )
+
+    def _start_busy(self):
+        self.log.clear()
+        self.scan_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.open_report_btn.setEnabled(False)
+        self.progress_bar.setVisible(True)
+
+    def _end_busy(self):
+        self.scan_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+
+    def start_scan(self):
+        folder, recurse, gap, clip, holding = self._current_settings()
+        if not folder.is_dir():
+            QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
+            return
+        self._save_settings(folder, recurse, gap, clip, holding)
+        self._start_busy()
+
+        self.thread = QThread()
+        self.worker = ScanWorker(folder, recurse, gap, clip)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished.connect(self.on_scan_finished)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.start()
+
+    def on_scan_finished(self, results: list, index_path):
+        self._end_busy()
+        self._index_path = index_path
+        self._single_report_path = results[0].html_path if len(results) == 1 else None
+        self.open_report_btn.setEnabled(bool(results))
+        self.apply_btn.setEnabled(bool(results))
+
+        if not results:
+            self.log.append("No RAW capture files found.")
+            return
+
+        n_sets = sum(len(r.bracket_sets) for r in results)
+        n_singles = sum(len(r.singles) for r in results)
+        n_hard = sum(r.n_hard for r in results)
+        self.log.append("")
+        self.log.append(f"Scanned {len(results)} folder(s) with RAW files.")
+        self.log.append(f"{n_sets} bracket set(s), {n_singles} single file(s) left alone.")
+        if n_hard:
+            self.log.append(f"{n_hard} set(s) flagged for manual HDR merge -- see the report.")
+        self.log.append("\nReview the report, then click Apply Moves when you're happy with the picks.")
+
+    def open_report(self):
+        path = self._index_path or self._single_report_path
+        if path and path.exists():
+            webbrowser.open(path.as_uri())
+
+    def start_apply(self):
+        folder, recurse, gap, clip, holding = self._current_settings()
+        if not folder.is_dir():
+            QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
+            return
+
+        reply = QMessageBox.question(
+            self, "Apply Moves",
+            "This moves every frame marked \"move\" in the report(s) into the "
+            f"holding folder (\"{holding}\"). Make sure you've reviewed the "
+            "report first. Continue?",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self._save_settings(folder, recurse, gap, clip, holding)
+        self._start_busy()
+        self.apply_btn.setEnabled(False)
+
+        self.thread = QThread()
+        self.worker = ApplyWorker(folder, recurse, holding)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished.connect(self.on_apply_finished)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.start()
+
+    def on_apply_finished(self, results: list, log_path):
+        self._end_busy()
+        self.apply_btn.setEnabled(True)
+
+        total_moved = sum(r.moved for r in results)
+        total_errors = sum(len(r.errors) for r in results)
+
+        if log_path:
+            self._last_log_path = log_path
+            self.open_log_btn.setVisible(True)
+        else:
+            self.open_log_btn.setVisible(False)
+
+        self.log.append("")
+        if not results:
+            self.log.append("Nothing to apply -- scan first.")
+            return
+        self.log.append(f"Applied {len(results)} folder(s).")
+        self.log.append(f"Moved {total_moved} file(s) total.")
+        if total_errors:
+            self.log.append(f"\n{total_errors} error(s):")
+            for r in results:
+                for p, msg in r.errors:
+                    self.log.append(f"  {p}: {msg}")
+
+        QMessageBox.information(
+            self, "Done",
+            f"Moved {total_moved} file(s) across {len(results)} folder(s)."
+            + (f"\n\n{total_errors} error(s) -- see the log." if total_errors else "")
+            + (f"\n\nLog: {log_path}" if log_path else "")
+        )
+
+    def on_progress(self, message: str):
+        self.log.append(message)
+
+    def open_log_in_editor(self):
+        if not self._last_log_path:
+            return
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["notepad.exe", str(self._last_log_path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-a", "TextEdit", str(self._last_log_path)])
+            else:
+                subprocess.Popen(["xdg-open", str(self._last_log_path)])
+        except OSError as e:
+            QMessageBox.warning(self, "Bracket Cleaner", f"Couldn't open the log file:\n{e}")
+
+    def on_failed(self, trace: str):
+        self._end_busy()
+        self.apply_btn.setEnabled(bool(self._index_path or self._single_report_path))
+        self.log.append("\nSomething went wrong:\n" + trace)
+        QMessageBox.critical(self, "Bracket Cleaner", "Something went wrong -- see the log for details.")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setWindowIcon(_app_icon())
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

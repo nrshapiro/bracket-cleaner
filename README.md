@@ -1,0 +1,179 @@
+# bracket-cleaner
+
+Finds exposure-bracket sets (AEB bursts, usually fired as a precaution
+and most of the time not even needed) in a folder of RAW photos, picks
+the single best-exposed frame from each set, and writes a reviewable
+HTML contact sheet before anything is ever moved.
+
+Non-keepers are never deleted outright — they're moved to a holding
+folder (default `_BracketCulls`, created alongside the photos) so you
+can spot-check them first.
+
+Comes in two forms, sharing the same underlying logic:
+
+- **A desktop app** — double-click, choose a folder, click Scan, review
+  the report, click Apply Moves.
+- **A command-line tool** — for scripted/batch use.
+
+Both are Windows only for now.
+
+---
+
+## For anyone just running this tool
+
+**No Python install needed.** Grab the latest build from this repo's
+[Releases page](../../releases/latest) (or the **Actions** tab for the
+newest build from `main`, if there isn't a tagged release yet):
+
+- **Desktop app:** `Bracket-Cleaner-GUI-Windows` → `Bracket-Cleaner-GUI.exe`
+- **Command line:** `bracket-cleaner-windows` → `bracket-cleaner.exe`
+
+Double-click the GUI to open it. Windows may show a "Windows protected
+your PC" SmartScreen warning the first time — this is a well-known false
+positive for unsigned PyInstaller apps like this one. Click **More info**,
+then **Run anyway**.
+
+### How it works
+
+1. **Scan.** Point it at a folder and click **Scan (build report)**.
+   Check **Include subfolders** to treat every subfolder with RAW files
+   as its own independent shoot (bracket sets are never grouped across
+   folders — a trip's 2024/2024-06-16/, 2024-06-20/, etc. each get their
+   own report). This writes, into each scanned folder:
+   - `_bracket_report.html` — a dark contact sheet: every bracket set,
+     thumbnails, which frame is the keeper, and why.
+   - `_bracket_decisions.json` — the picks behind it, hand-editable.
+   - `_bracket_thumbs/` — the preview JPEGs the report displays.
+
+   Nothing is moved at this stage.
+
+2. **Review.** Click **Open Report**. If you disagree with a pick, open
+   `_bracket_decisions.json` in a text editor and flip `"action"` to
+   `"keep"` or `"move"` for the frame(s) you want to change.
+
+3. **Apply.** Click **Apply Moves**. Every frame still marked `"move"`
+   goes into the holding folder; its `.xmp` sidecar travels with it.
+
+### Picking the best exposure
+
+The picker optimizes for fewest blown highlights: it chooses the
+**brightest** frame in the set whose clipped-highlight area stays within
+a budget (default 5%, adjustable in the GUI or via `--recoverable-clip`)
+— an ETTR-style pick that keeps more usable shadow/midtone detail than
+simply avoiding all clipping. If every frame in a set exceeds the
+budget, it falls back to whichever frame clips least.
+
+A set is flagged **"high dynamic range — consider a manual HDR merge"**
+when the keeper had to sit well below the set's brightest frame to stay
+under budget: real highlight detail likely exists above it that no
+single developed frame can capture. This tool doesn't attempt to
+auto-merge those (tested and dropped — handheld-camera-shake and
+wind-blown-foliage motion between bracket frames produced visible ghost
+artifacts that simple alignment couldn't fix); it just flags them for
+you to merge by hand with your usual HDR tool.
+
+If a bracket set already has a merged output sitting in the folder
+(matched by filename suffix: `-HDR`, `-Pano`, `-Panorama`, `-Merge`,
+`-Merged`, `-Stack`), the best individual frame is still picked and kept
+alongside it — only the other raw frames in that set move to holding.
+
+### Command line
+
+```
+bracket-cleaner "L:\Photos\2024-06-16 Thacher"                 # scan
+bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse        # scan every subfolder too
+bracket-cleaner "L:\Photos\2024-06-16 Thacher" --apply           # move per the decisions file(s)
+bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse --apply # apply across every subfolder
+```
+
+Run `bracket-cleaner --help` for the full flag list, including `--gap`
+(bracket-set time grouping, default 6 sec) and `--holding-folder`
+(default `_BracketCulls`).
+
+---
+
+## For development
+
+### Requirements
+
+- Python 3.9+
+
+### Install from source
+
+```bash
+pip install -e ".[dev]"
+```
+
+This installs both commands — `bracket-cleaner` (CLI) and
+`bracket-cleaner-gui` (desktop app) — plus `pytest`, `pyinstaller`, and
+`PyQt6` for development/building.
+
+Run the GUI from source directly with:
+
+```bash
+bracket-cleaner-gui
+```
+
+### Building the executable yourself
+
+Normally you don't need to — GitHub Actions builds both (the CLI exe and
+the GUI exe) automatically on every push to `main`, and the results show
+up under the **Actions** tab (or **Releases**, for tagged versions). Grab
+the build from there rather than building locally, unless you're changing
+the code and need to test something.
+
+```powershell
+# CLI -- from src/run_bracket_cleaner.py, a thin wrapper (PyInstaller
+# needs a plain top-level script; running cli.py directly would break its
+# internal relative imports). --collect-all rawpy bundles libraw's native
+# DLL, which PyInstaller's default import-scan otherwise misses.
+pyinstaller --onefile --name bracket-cleaner --paths src --collect-all rawpy `
+  src/run_bracket_cleaner.py
+
+# GUI -- same wrapper idea, plus --windowed (no console window)
+pyinstaller --onefile --windowed --name Bracket-Cleaner-GUI --paths src --collect-all rawpy `
+  --add-data "src/bracket_cleaner/assets;bracket_cleaner/assets" `
+  src/run_bracket_cleaner_gui.py
+```
+
+## Releasing a new version
+
+Before tagging, bump the version number in two places so it matches the
+tag you're about to create (nothing does this automatically):
+
+- `src/bracket_cleaner/__init__.py` — `__version__ = "X.Y.Z"`
+- `pyproject.toml` — `version = "X.Y.Z"`
+
+Then tag that commit `vX.Y.Z` and push the tag — GitHub Actions builds
+both artifacts and attaches them to a new Release automatically:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## Development / tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+The tests cover the pure grouping/keeper/hard-set/recursion/apply logic
+without needing real RAW files or rawpy/opencv (`score_frame` itself,
+the only part that needs those, isn't exercised — it's built from
+`Frame` objects directly instead).
+
+## Supported RAW extensions
+
+`.raf .nef .cr2 .cr3 .arw .orf .rw2 .dng`
+
+## Where this came from
+
+Built from scratch for this account's photo-culling workflow, in the
+same CLI+GUI/core-logic-split shape as this account's other Windows
+tools (`jpeg-companion-cleaner`, `photo-date-organizer`, `add_frontmatter`),
+with GitHub Actions building the `.exe` files. The exposure-picker and
+hard-set-flagging logic went through a few rounds of real-photo testing
+and tuning before landing on the ETTR-with-budget approach described
+above.

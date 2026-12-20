@@ -1,0 +1,116 @@
+"""
+cli.py -- command-line entry point for Bracket Cleaner.
+
+    bracket-cleaner "L:\\Photos\\2024-06-16 Thacher"                 # scan, write report
+    bracket-cleaner "L:\\Photos\\2024-06-16 Thacher" --recurse        # scan every subfolder too
+    bracket-cleaner "L:\\Photos\\2024-06-16 Thacher" --apply          # move per the decisions file
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__, core
+
+
+def main(argv=None) -> int:
+    print(f"Bracket Cleaner v{__version__}")
+
+    ap = argparse.ArgumentParser(
+        prog="bracket-cleaner",
+        description=(
+            "Detect exposure-bracket sets in a folder of RAW photos, pick the "
+            "best-exposed frame from each, and write a reviewable HTML report "
+            "before anything is ever moved."
+        ),
+    )
+    ap.add_argument("folder", type=Path, help="Folder to scan")
+    ap.add_argument(
+        "--recurse", action="store_true",
+        help="Also scan every subfolder, each treated as its own independent shoot "
+             "(bracket sets are never grouped across folders)",
+    )
+    ap.add_argument(
+        "--apply", action="store_true",
+        help="Move every frame marked \"move\" per the _bracket_decisions.json file(s) "
+             "already sitting in the folder(s) -- run without --apply first to generate them",
+    )
+    ap.add_argument(
+        "--gap", type=float, default=core.DEFAULT_GAP_SECONDS,
+        help=f"Max seconds between frames in the same bracket set (default {core.DEFAULT_GAP_SECONDS})",
+    )
+    ap.add_argument(
+        "--recoverable-clip", type=float, default=core.DEFAULT_RECOVERABLE_CLIP_PCT,
+        help="Clip-highlight pct budget: picks the brightest frame in a set whose clipped-highlight "
+             f"area stays within this budget, an ETTR-style pick (default {core.DEFAULT_RECOVERABLE_CLIP_PCT})",
+    )
+    ap.add_argument(
+        "--holding-folder", default=core.DEFAULT_HOLDING_FOLDER,
+        help=f"Name of the holding folder, created inside each scanned folder (default {core.DEFAULT_HOLDING_FOLDER})",
+    )
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = ap.parse_args(argv)
+
+    folder = args.folder.resolve()
+    if not folder.is_dir():
+        print(f"Not a folder: {folder}", file=sys.stderr)
+        return 1
+
+    if args.apply:
+        decision_folders = core.discover_decision_folders(folder, args.recurse)
+        if not decision_folders:
+            scope = "folder or its subfolders" if args.recurse else "folder"
+            print(f"No {core.DECISIONS_JSON_NAME} found in that {scope} -- scan first (without --apply).",
+                  file=sys.stderr)
+            return 1
+
+        apply_results = []
+        for f in decision_folders:
+            r = core.apply_folder(f, args.holding_folder, progress_cb=print)
+            if r is not None:
+                apply_results.append(r)
+
+        total_moved = sum(r.moved for r in apply_results)
+        total_errors = sum(len(r.errors) for r in apply_results)
+        print(f"\nScanned {len(decision_folders)} folder(s) with decisions.")
+        print(f"Moved {total_moved} file(s) total.")
+        if total_errors:
+            print(f"{total_errors} error(s):")
+            for r in apply_results:
+                for p, msg in r.errors:
+                    print(f"  {p}: {msg}")
+        log_path = core.write_apply_log_csv(folder, apply_results)
+        if log_path:
+            print(f"Log saved to: {log_path}")
+        return 0
+
+    shoot_folders = core.discover_shoot_folders(folder, args.recurse)
+    scan_results = []
+    for f in shoot_folders:
+        r = core.scan_folder(f, args.gap, args.recoverable_clip, progress_cb=print)
+        if r.n_raw:
+            scan_results.append(r)
+
+    if not scan_results:
+        print("No RAW capture files found.")
+        return 0
+
+    index_path = core.write_index(folder, scan_results)
+
+    print(f"\nScanned {len(scan_results)} folder(s) with RAW files.")
+    print(f"{sum(len(r.bracket_sets) for r in scan_results)} bracket set(s), "
+          f"{sum(len(r.singles) for r in scan_results)} single file(s) left alone.")
+    n_hard = sum(r.n_hard for r in scan_results)
+    if n_hard:
+        print(f"{n_hard} set(s) flagged for manual HDR merge.")
+    if index_path:
+        print(f"Index: {index_path}")
+    else:
+        print(f"Report: {scan_results[0].html_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,148 @@
+name: Build executables
+
+# Builds two standalone Windows artifacts, neither needing Python installed
+# on the machine that runs them:
+#   1. bracket-cleaner.exe       -- the command-line tool
+#   2. Bracket-Cleaner-GUI.exe   -- the desktop app
+#
+# Runs on every push to main (so a fresh build is always available from
+# the Actions tab), and attaches both to a GitHub Release when you push a
+# version tag like "v1.0.0".
+#
+# Manual run: Actions tab -> "Build executables" -> "Run workflow".
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+jobs:
+  # On a version-tag push, fails the whole workflow (so nothing gets built
+  # or attached to the Release) unless __init__.py's __version__ and
+  # pyproject.toml's version both match the tag. No-ops on a plain push to
+  # main (no tag to check against).
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify __version__ and pyproject.toml match the pushed tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          INIT_VERSION=$(grep -oP '__version__ = "\K[^"]+' src/bracket_cleaner/__init__.py)
+          PYPROJECT_VERSION=$(grep -oP '^version = "\K[^"]+' pyproject.toml)
+          echo "Tag: $TAG_VERSION | __init__.py: $INIT_VERSION | pyproject.toml: $PYPROJECT_VERSION"
+          if [ "$TAG_VERSION" != "$INIT_VERSION" ] || [ "$TAG_VERSION" != "$PYPROJECT_VERSION" ]; then
+            echo "::error::Version mismatch: tag is $TAG_VERSION, __init__.py has $INIT_VERSION, pyproject.toml has $PYPROJECT_VERSION. Bump both files to match the tag and re-push."
+            exit 1
+          fi
+
+  # Fast regression check against tests/ -- runs on every push (not just a
+  # tag push), independent of and before the slower exe builds.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run tests
+        run: pytest tests/ -v
+
+  build-cli:
+    needs: [check-version, test]
+    runs-on: windows-latest
+    permissions:
+      contents: write  # needed for the "Attach to release" step to upload assets
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+          pip install pyinstaller
+
+      - name: Build bracket-cleaner.exe
+        # Built from src/run_bracket_cleaner.py, not cli.py directly:
+        # PyInstaller runs its target as a standalone top-level script, and
+        # cli.py uses relative imports (`from . import core`) that only
+        # resolve when bracket_cleaner is imported as a package.
+        # --paths src puts src/ on sys.path so the wrapper's import finds
+        # the package and those relative imports work.
+        # --collect-all rawpy bundles libraw's native DLL, which
+        # PyInstaller's default import-scan otherwise misses.
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --name bracket-cleaner `
+            --paths src `
+            --collect-all rawpy `
+            --icon "src/bracket_cleaner/assets/icon.ico" `
+            src/run_bracket_cleaner.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bracket-cleaner-windows
+          path: dist/bracket-cleaner.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/bracket-cleaner.exe
+
+  build-gui:
+    needs: [check-version, test]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[gui]"
+          pip install pyinstaller
+
+      - name: Build Bracket-Cleaner-GUI.exe
+        # Built from src/run_bracket_cleaner_gui.py for the same reason
+        # the CLI build uses its own wrapper script (see that job's
+        # comment above). --windowed suppresses the console window.
+        # --add-data bundles the icon the GUI reads via importlib.resources
+        # at runtime (for the window/taskbar icon), separately from --icon,
+        # which only sets the .exe file's own icon in Explorer.
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --windowed --name Bracket-Cleaner-GUI `
+            --paths src `
+            --collect-all rawpy `
+            --icon "src/bracket_cleaner/assets/icon.ico" `
+            --add-data "src/bracket_cleaner/assets;bracket_cleaner/assets" `
+            src/run_bracket_cleaner_gui.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bracket-Cleaner-GUI-Windows
+          path: dist/Bracket-Cleaner-GUI.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Bracket-Cleaner-GUI.exe

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bracket-cleaner"
+version = "1.0.0"
+description = "Detect exposure-bracket photo sets, pick the best-exposed frame, move the rest to a holding folder for review."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "Neil Shapiro" }
+]
+dependencies = [
+    "rawpy",
+    "opencv-python-headless",
+    "numpy",
+    "pillow",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.4"]
+dev = ["pytest", "pyinstaller", "PyQt6>=6.4"]
+
+[project.scripts]
+bracket-cleaner = "bracket_cleaner.cli:main"
+
+[project.gui-scripts]
+bracket-cleaner-gui = "bracket_cleaner.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+bracket_cleaner = ["assets/*"]
