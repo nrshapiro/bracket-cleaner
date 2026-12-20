@@ -42,12 +42,14 @@ class ScanWorker(QObject):
     finished = pyqtSignal(list, object)   # list[core.ScanResult], index_path or None
     failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float):
+    def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float,
+                 tiebreak_close_groups: bool = False):
         super().__init__()
         self.folder = folder
         self.recurse = recurse
         self.gap = gap
         self.recoverable_clip = recoverable_clip
+        self.tiebreak_close_groups = tiebreak_close_groups
 
     def run(self):
         try:
@@ -58,7 +60,10 @@ class ScanWorker(QObject):
                 return
             results = []
             for f in shoot_folders:
-                r = core.scan_folder(f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit)
+                r = core.scan_folder(
+                    f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
+                    tiebreak_close_groups=self.tiebreak_close_groups,
+                )
                 if r.n_raw:
                     results.append(r)
             index_path = core.write_index(self.folder, results) if results else None
@@ -135,6 +140,19 @@ class MainWindow(QMainWindow):
         self.recurse_cb = QCheckBox("Include subfolders (each treated as its own shoot)")
         self.recurse_cb.setChecked(bool(last.get("recurse", False)))
 
+        self.tiebreak_cb = QCheckBox(
+            "Pick a keeper for close-exposure groups too (risks culling real panorama frames)"
+        )
+        self.tiebreak_cb.setChecked(bool(last.get("tiebreak_close_groups", False)))
+        self.tiebreak_cb.setToolTip(
+            "Off (default): a time-clustered group whose exposure barely varies is left alone -- "
+            "it's often a panorama sweep or same-exposure burst, not a real bracket.\n"
+            "On: picks a 'best' frame from those groups too and moves the rest, same as a real "
+            "bracket. Useful when you can see by eye that one frame is clearly the keeper, but if "
+            "the group actually is a panorama this will wrongly move its other frames to holding -- "
+            "always check the report's flagged 'close-exposure' sets before applying."
+        )
+
         settings_row = QHBoxLayout()
         settings_row.addWidget(QLabel("Bracket gap (sec):"))
         self.gap_spin = QDoubleSpinBox()
@@ -190,6 +208,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("Folder to scan:"))
         layout.addLayout(source_row)
         layout.addWidget(self.recurse_cb)
+        layout.addWidget(self.tiebreak_cb)
         layout.addLayout(settings_row)
         layout.addLayout(run_row)
         layout.addWidget(self.progress_bar)
@@ -225,12 +244,14 @@ class MainWindow(QMainWindow):
         gap = self.gap_spin.value()
         clip = self.clip_spin.value()
         holding = self.holding_edit.text().strip() or core.DEFAULT_HOLDING_FOLDER
-        return folder, recurse, gap, clip, holding
+        tiebreak = self.tiebreak_cb.isChecked()
+        return folder, recurse, gap, clip, holding, tiebreak
 
-    def _save_settings(self, folder, recurse, gap, clip, holding):
+    def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak):
         config.save_config(
             source=str(folder), recurse=recurse, gap=gap,
             recoverable_clip=clip, holding_folder=holding,
+            tiebreak_close_groups=tiebreak,
         )
 
     def _start_busy(self):
@@ -245,15 +266,15 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
 
     def start_scan(self):
-        folder, recurse, gap, clip, holding = self._current_settings()
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
-        self._save_settings(folder, recurse, gap, clip, holding)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = ScanWorker(folder, recurse, gap, clip)
+        self.worker = ScanWorker(folder, recurse, gap, clip, tiebreak)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -278,6 +299,7 @@ class MainWindow(QMainWindow):
         n_singles = sum(len(r.singles) for r in results)
         n_hard = sum(r.n_hard for r in results)
         n_excluded = sum(len(r.excluded_bursts) for r in results)
+        n_close = sum(r.n_close_exposure for r in results)
         self.log.append("")
         self.log.append(f"Scanned {len(results)} folder(s) with RAW files.")
         self.log.append(f"{n_sets} bracket set(s), {n_singles} single file(s) left alone.")
@@ -287,6 +309,10 @@ class MainWindow(QMainWindow):
             self.log.append(
                 f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst) -- see the report."
             )
+        if n_close:
+            self.log.append(
+                f"{n_close} close-exposure set(s) tie-broken -- verify these in the report before applying."
+            )
         self.log.append("\nReview the report, then click Apply Moves when you're happy with the picks.")
 
     def open_report(self):
@@ -295,7 +321,7 @@ class MainWindow(QMainWindow):
             webbrowser.open(path.as_uri())
 
     def start_apply(self):
-        folder, recurse, gap, clip, holding = self._current_settings()
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
@@ -309,7 +335,7 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._save_settings(folder, recurse, gap, clip, holding)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
         self._start_busy()
         self.apply_btn.setEnabled(False)
 

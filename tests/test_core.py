@@ -285,3 +285,105 @@ def test_scan_folder_still_treats_real_bracket_as_a_set(tmp_path, monkeypatch):
     assert len(result.bracket_sets) == 1
     assert result.n_move == 4
     assert result.n_keep == 1
+
+
+def test_camera_tag_distinguishes_different_cameras():
+    # Real filenames from the Thacher Park Set 6 bug: a Nikon body (.NEF,
+    # "N71K" code) and a Fuji body (.RAF, "XT1A" code).
+    nikon = core.camera_tag(Path("20161025 Thacher Park N71K7504.NEF"))
+    fuji = core.camera_tag(Path("20161025 Thacher Park XT1A6873.RAF"))
+    assert nikon != fuji
+    assert core.camera_tag(Path("...N71K7505.NEF")) == nikon
+    assert core.camera_tag(Path("...XT1A6874.RAF")) == fuji
+
+
+def test_scan_folder_never_merges_frames_from_different_cameras(tmp_path, monkeypatch):
+    """Reproduces the real bug: Thacher Park 2016-10-25, Set 6. Two Nikon
+    frames and two Fuji frames happened to fire within --gap of each other
+    and their brightness happened to ramp (26.1 -> 22.2 -> 95.2 -> 141.0,
+    5.4x spread -- well above MIN_BRACKET_SPREAD_RATIO), so the old
+    grouping wrongly treated all four as one bracket and picked the Fuji
+    frame as keeper, queuing a second Fuji frame AND both Nikon frames for
+    the holding folder. No bracket set may ever mix two camera_tag values."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = [
+        "20161025 Thacher Park N71K7504.NEF",
+        "20161025 Thacher Park N71K7505.NEF",
+        "20161025 Thacher Park XT1A6873.RAF",
+        "20161025 Thacher Park XT1A6874.RAF",
+    ]
+    mtimes = [0.0, 1.0, 2.0, 3.0]
+    brightnesses = [26.1, 22.2, 95.2, 141.0]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b)
+        for n, t, b in zip(names, mtimes, brightnesses)
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    for bset in result.bracket_sets:
+        assert len({core.camera_tag(fr.path) for fr in bset.frames}) == 1
+    for burst in result.excluded_bursts:
+        assert len({core.camera_tag(fr.path) for fr in burst.frames}) == 1
+    # Neither camera's pair clears the exposure-spread bar on its own
+    # (1.18x and 1.48x), so with tiebreak off nothing is moved at all --
+    # the safe outcome, versus the original bug's 3 files queued for
+    # the holding folder.
+    assert result.n_move == 0
+
+
+def test_tiebreak_close_groups_off_by_default_leaves_burst_untouched(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["a.raf", "b.raf", "c.raf"]
+    brightnesses = [47.0, 76.0, 113.0]  # 2.4x spread, the Thacher Set 11 case
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        for i, (n, b) in enumerate(zip(names, brightnesses))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert result.bracket_sets == []
+    assert len(result.excluded_bursts) == 1
+    assert result.n_move == 0
+
+
+def test_tiebreak_close_groups_on_picks_a_keeper(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["a.raf", "b.raf", "c.raf"]
+    brightnesses = [47.0, 76.0, 113.0]
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        for i, (n, b) in enumerate(zip(names, brightnesses))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0, tiebreak_close_groups=True)
+
+    assert result.excluded_bursts == []
+    assert len(result.bracket_sets) == 1
+    bset = result.bracket_sets[0]
+    assert bset.close_exposure is True
+    assert result.n_move == 2
+    assert result.n_keep == 1

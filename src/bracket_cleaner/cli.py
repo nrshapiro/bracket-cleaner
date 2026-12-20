@@ -50,6 +50,13 @@ def main(argv=None) -> int:
         "--holding-folder", default=core.DEFAULT_HOLDING_FOLDER,
         help=f"Name of the holding folder, created inside each scanned folder (default {core.DEFAULT_HOLDING_FOLDER})",
     )
+    ap.add_argument(
+        "--tiebreak-close-groups", action="store_true",
+        help="Also pick a keeper for time-clustered groups whose exposure barely varies, instead of "
+             "leaving them alone. Those groups are often a panorama sweep or same-exposure burst, not "
+             "a real bracket -- turning this on risks moving real panorama source frames to holding, "
+             "so review the report's flagged 'close-exposure' sets before applying",
+    )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
@@ -89,7 +96,10 @@ def main(argv=None) -> int:
     shoot_folders = core.discover_shoot_folders(folder, args.recurse)
     scan_results = []
     for f in shoot_folders:
-        r = core.scan_folder(f, args.gap, args.recoverable_clip, progress_cb=print)
+        r = core.scan_folder(
+            f, args.gap, args.recoverable_clip, progress_cb=print,
+            tiebreak_close_groups=args.tiebreak_close_groups,
+        )
         if r.n_raw:
             scan_results.append(r)
 
@@ -108,6 +118,9 @@ def main(argv=None) -> int:
     n_excluded = sum(len(r.excluded_bursts) for r in scan_results)
     if n_excluded:
         print(f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst).")
+    n_close = sum(r.n_close_exposure for r in scan_results)
+    if n_close:
+        print(f"{n_close} close-exposure set(s) tie-broken -- verify these before applying.")
     if index_path:
         print(f"Index: {index_path}")
     else:

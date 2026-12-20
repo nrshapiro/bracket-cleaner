@@ -88,6 +88,14 @@ HDR_RATIO_THRESH = 0.5
 # ExcludedBurst.
 MIN_BRACKET_SPREAD_RATIO = 2.5
 
+# Pulls a "this frame came from the same camera/sequence" tag out of a
+# filename's trailing letter-code before its frame number -- "XT1A" from
+# "...XT1A6874.RAF", "N71K" from "...N71K7504.NEF". Two cameras shooting
+# the same scene minutes apart can interleave within --gap by sheer
+# coincidence, and if their brightness happens to ramp, nothing else
+# would catch it. See camera_tag() below.
+CAMERA_TAG_RE = re.compile(r"([A-Za-z]{2,})\d+$")
+
 DEFAULT_GAP_SECONDS = 6.0
 DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
 DEFAULT_HOLDING_FOLDER = "_BracketCulls"
@@ -119,6 +127,13 @@ class BracketSet:
     frames: list = field(default_factory=list)
     merged_file: Optional[Path] = None
     needs_merge: bool = False
+    # True when this set's brightness spread fell under
+    # MIN_BRACKET_SPREAD_RATIO and a keeper was still picked only because
+    # tiebreak_close_groups was turned on -- it may actually be a
+    # panorama or burst, not a real bracket; flagged distinctly in the
+    # report rather than looking like an ordinary confident pick.
+    close_exposure: bool = False
+    spread_ratio: float = 1.0
 
 
 @dataclass
@@ -146,6 +161,10 @@ class ScanResult:
     @property
     def n_hard(self) -> int:
         return sum(1 for s in self.bracket_sets if s.needs_merge and not s.merged_file)
+
+    @property
+    def n_close_exposure(self) -> int:
+        return sum(1 for s in self.bracket_sets if s.close_exposure)
 
     @property
     def n_keep(self) -> int:
@@ -243,11 +262,31 @@ def score_frame(path: Path):
     return f, small
 
 
+def camera_tag(path: Path) -> str:
+    """Best-effort "same camera" tag for a frame, from its filename's
+    trailing letter-code (if any) plus its extension -- e.g. "xt1a.raf"
+    for "...XT1A6874.RAF", "n71k.nef" for "...N71K7504.NEF". Frames from
+    two different tags are never merged into one bracket set even if
+    they land in the same time/brightness window -- real-world case: a
+    Nikon body and a Fuji body shooting the same scene, their frames
+    interleaving within --gap by coincidence, with brightness that
+    happened to ramp across the mixed set (see Set 6, Thacher Park
+    2016-10-25: two Nikon frames + two Fuji frames wrongly merged).
+    When no letter-code is found (purely numeric frame names), this
+    falls back to the extension alone, which still separates different
+    RAW formats shot the same day."""
+    m = CAMERA_TAG_RE.search(path.stem)
+    code = m.group(1).lower() if m else ""
+    return f"{code}{path.suffix.lower()}"
+
+
 def group_into_sets(raws, gap_seconds: float):
     """Group raw frames into bracket sets by capture-time proximity, then
     split further on a sudden brightness drop -- AEB brackets fired back to
     back with too little pause to separate by timestamp alone still show a
-    clear ramp reset (dark end of one bracket to dark start of the next)."""
+    clear ramp reset (dark end of one bracket to dark start of the next) --
+    and on a change of camera_tag, so two cameras' frames that happen to
+    interleave in time are never merged into one set."""
     frames_sorted = sorted(raws, key=lambda fr: fr.mtime)
     time_runs, current = [], []
     for fr in frames_sorted:
@@ -262,7 +301,12 @@ def group_into_sets(raws, gap_seconds: float):
     for run in time_runs:
         sub, cur = [], [run[0]]
         for prev, fr in zip(run, run[1:]):
-            if prev.mean_brightness > 0 and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO:
+            brightness_reset = (
+                prev.mean_brightness > 0
+                and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO
+            )
+            camera_changed = camera_tag(prev.path) != camera_tag(fr.path)
+            if brightness_reset or camera_changed:
                 sub.append(cur)
                 cur = []
             cur.append(fr)
@@ -294,11 +338,22 @@ def scan_folder(
     gap_seconds: float = DEFAULT_GAP_SECONDS,
     recoverable_clip_pct: float = DEFAULT_RECOVERABLE_CLIP_PCT,
     progress_cb: ProgressCB = None,
+    tiebreak_close_groups: bool = False,
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
     into that folder. Returns the ScanResult even if nothing was found
-    (n_raw == 0) -- callers decide whether that's worth reporting."""
+    (n_raw == 0) -- callers decide whether that's worth reporting.
+
+    tiebreak_close_groups: when a time-clustered group's brightness
+    spread falls under MIN_BRACKET_SPREAD_RATIO (so it isn't a confident
+    AEB bracket -- more likely a panorama sweep or same-exposure burst),
+    the default is to leave every frame in it alone. Turning this on
+    picks one "best" frame from it anyway and moves the rest, same as a
+    real bracket -- useful when you can see by eye that one frame in a
+    close-exposure group is clearly the keeper, but it comes with the
+    real risk of wrongly culling frames from an actual panorama, since
+    this tool has no way to tell the two apart by exposure alone."""
     folder = folder.resolve()
     raws, merges = find_raw_files(folder)
     result = ScanResult(folder=folder, n_raw=len(raws), n_merges=len(merges))
@@ -335,17 +390,19 @@ def scan_folder(
         darkest_val = min(fr.mean_brightness for fr in g)
         spread_ratio = brightest_val / darkest_val if darkest_val > 0 else float("inf")
 
-        if spread_ratio < MIN_BRACKET_SPREAD_RATIO:
-            # Time-clustered, but exposure barely varies -- not an AEB
-            # bracket (a panorama sweep or same-exposure burst). Leave
-            # every frame alone rather than picking a "best" one.
+        is_close_exposure = spread_ratio < MIN_BRACKET_SPREAD_RATIO
+        if is_close_exposure and not tiebreak_close_groups:
+            # Time-clustered, but exposure barely varies -- not a
+            # confident AEB bracket (a panorama sweep or same-exposure
+            # burst). Leave every frame alone rather than picking a
+            # "best" one, unless tiebreak_close_groups opted into that.
             for fr in g:
                 fr.action = "keep"
             excluded_bursts.append(ExcludedBurst(frames=g, spread_ratio=spread_ratio))
             continue
 
         set_idx += 1
-        bset = BracketSet(index=set_idx, frames=g)
+        bset = BracketSet(index=set_idx, frames=g, close_exposure=is_close_exposure, spread_ratio=spread_ratio)
 
         # does a merged output exist whose frame number matches any frame
         # in this set?
@@ -413,6 +470,7 @@ def build_report(result: ScanResult) -> None:
             "set": bset.index,
             "merged_file": str(bset.merged_file.name) if bset.merged_file else None,
             "needs_manual_hdr_merge": bset.needs_merge,
+            "close_exposure": bset.close_exposure,
             "frames": set_rows,
         })
 
@@ -447,12 +505,20 @@ def build_report(result: ScanResult) -> None:
             'always read "less sharp") \u2014 judge focus by eye from the '
             'thumbnails, not from the sharpness number alone.</div>'
         )
+        close_exposure_note = (
+            f'<div class="close-note">Exposure barely varies across this set '
+            f'({bset.spread_ratio:.2f}&times; spread) \u2014 this may be a panorama sweep or '
+            f'same-exposure burst rather than a real bracket. A keeper was picked anyway because '
+            f'tie-break is turned on; double-check this set before applying.</div>'
+            if bset.close_exposure else ""
+        )
 
         rows_html.append(f"""
         <div class="bracket-set">
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
           {merged_note}
           {hard_note}
+          {close_exposure_note}
           {blur_note}
           <div class="frames">{thumbs_html}</div>
         </div>""")
@@ -516,6 +582,7 @@ h1 {{ font-size: 1.4em; }}
 .hard-note {{ background:#4a1313; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .blur-note {{ background:#4a3413; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .excluded-note {{ background:#2a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.close-note {{ background:#3a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
 .singles ul {{ columns:3; font-size:.85em; }}
 </style></head>
@@ -527,6 +594,7 @@ h1 {{ font-size: 1.4em; }}
   {len(singles)} single (non-bracket) file(s) left untouched
   {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
   {f" &middot; <b>{n_excluded} time-clustered group(s) left alone (likely panorama/burst)</b>" if n_excluded else ""}
+  {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken \u2014 verify these</b>" if result.n_close_exposure else ""}
   <br><br>
   Nothing has been moved yet. Review below, edit <code>{DECISIONS_JSON_NAME}</code>
   if you want to flip any pick, then apply.

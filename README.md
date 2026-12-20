@@ -94,6 +94,26 @@ in the report under its own heading ("left alone — likely panorama or
 burst") so you can confirm that's actually what it is. If you want to
 flip one, do it manually in `_bracket_decisions.json`.
 
+Sometimes a close-exposure group does have an obvious best frame by eye
+(a slightly different cloud pattern, a better moment of light) even
+though the numbers can't tell them apart. `--tiebreak-close-groups`
+(or the GUI's matching checkbox) picks a keeper for those groups too
+instead of leaving them alone — but it comes with the same risk this
+whole section exists to avoid: if the group actually is a panorama,
+this will move its other source frames to holding. Sets picked this
+way are flagged in the report as "close-exposure... verify these"
+rather than looking like an ordinary confident pick, and it's off by
+default.
+
+### Frames from more than one camera
+
+If two cameras were used on the same shoot and their frames happen to
+land within `--gap` of each other, they're never merged into the same
+bracket set — a filename-based camera tag (the letter code before the
+frame number, e.g. `XT1A` vs `N71K`, plus the extension) splits the
+group first, even when the mixed brightness values would otherwise
+look like a plausible bracket ramp.
+
 ### Command line
 
 ```
