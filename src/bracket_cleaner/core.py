@@ -594,7 +594,7 @@ h1 {{ font-size: 1.4em; }}
   {len(singles)} single (non-bracket) file(s) left untouched
   {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
   {f" &middot; <b>{n_excluded} time-clustered group(s) left alone (likely panorama/burst)</b>" if n_excluded else ""}
-  {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken \u2014 verify these</b>" if result.n_close_exposure else ""}
+  {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken — verify these</b>" if result.n_close_exposure else ""}
   <br><br>
   Nothing has been moved yet. Review below, edit <code>{DECISIONS_JSON_NAME}</code>
   if you want to flip any pick, then apply.
