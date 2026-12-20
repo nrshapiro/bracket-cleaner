@@ -77,6 +77,23 @@ If a bracket set already has a merged output sitting in the folder
 `-Merged`, `-Stack`), the best individual frame is still picked and kept
 alongside it — only the other raw frames in that set move to holding.
 
+### Panoramas and other same-exposure bursts
+
+Frames shot close together in time aren't always a bracket — a panorama
+sweep (locked exposure, different framing per frame) or a continuous
+burst can land in the same time window. A real exposure bracket is
+defined by its brightness *ramp* (every AEB set in testing spanned at
+least 4x between its darkest and brightest frame); a panorama or
+same-exposure burst has almost no spread.
+
+So a time-clustered group only becomes a bracket set if its brightest
+frame is at least `MIN_BRACKET_SPREAD_RATIO` (2.5x by default) brighter
+than its darkest. A group that doesn't clear that bar is left
+completely untouched — nothing in it is ever marked "move" — and shown
+in the report under its own heading ("left alone — likely panorama or
+burst") so you can confirm that's actually what it is. If you want to
+flip one, do it manually in `_bracket_decisions.json`.
+
 ### Command line
 
 ```

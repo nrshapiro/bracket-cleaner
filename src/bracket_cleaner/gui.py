@@ -277,11 +277,16 @@ class MainWindow(QMainWindow):
         n_sets = sum(len(r.bracket_sets) for r in results)
         n_singles = sum(len(r.singles) for r in results)
         n_hard = sum(r.n_hard for r in results)
+        n_excluded = sum(len(r.excluded_bursts) for r in results)
         self.log.append("")
         self.log.append(f"Scanned {len(results)} folder(s) with RAW files.")
         self.log.append(f"{n_sets} bracket set(s), {n_singles} single file(s) left alone.")
         if n_hard:
             self.log.append(f"{n_hard} set(s) flagged for manual HDR merge -- see the report.")
+        if n_excluded:
+            self.log.append(
+                f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst) -- see the report."
+            )
         self.log.append("\nReview the report, then click Apply Moves when you're happy with the picks.")
 
     def open_report(self):

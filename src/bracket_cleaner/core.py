@@ -79,6 +79,15 @@ BRIGHTNESS_RESET_RATIO = 0.6
 # single developed frame can't capture.
 HDR_RATIO_THRESH = 0.5
 
+# A time-clustered group of frames only counts as an exposure bracket if
+# its brightest frame is at least this many times brighter than its
+# darkest -- that's the whole point of AEB (every real bracket tested had
+# 4x-13x spread). A panorama sweep or a same-exposure burst shot within
+# the same time gap will have a ratio near 1.0 (locked exposure) and is
+# left untouched instead of having a "best" frame picked from it -- see
+# ExcludedBurst.
+MIN_BRACKET_SPREAD_RATIO = 2.5
+
 DEFAULT_GAP_SECONDS = 6.0
 DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
 DEFAULT_HOLDING_FOLDER = "_BracketCulls"
@@ -113,10 +122,22 @@ class BracketSet:
 
 
 @dataclass
+class ExcludedBurst:
+    """A time-clustered group of frames that was NOT treated as an
+    exposure bracket because its brightness barely varies -- most likely
+    a panorama sweep or a locked-exposure burst, not AEB. Nothing in it is
+    touched; it's surfaced in the report purely so you can confirm that's
+    what it actually is."""
+    frames: list = field(default_factory=list)
+    spread_ratio: float = 1.0
+
+
+@dataclass
 class ScanResult:
     folder: Path
     bracket_sets: list = field(default_factory=list)
     singles: list = field(default_factory=list)
+    excluded_bursts: list = field(default_factory=list)
     n_raw: int = 0
     n_merges: int = 0
     html_path: Optional[Path] = None
@@ -303,12 +324,26 @@ def scan_folder(
 
     groups = group_into_sets(scored, gap_seconds)
 
-    bracket_sets, singles = [], []
+    bracket_sets, singles, excluded_bursts = [], [], []
     set_idx = 0
     for g in groups:
         if len(g) < 2:
             singles.extend(g)
             continue
+
+        brightest_val = max(fr.mean_brightness for fr in g)
+        darkest_val = min(fr.mean_brightness for fr in g)
+        spread_ratio = brightest_val / darkest_val if darkest_val > 0 else float("inf")
+
+        if spread_ratio < MIN_BRACKET_SPREAD_RATIO:
+            # Time-clustered, but exposure barely varies -- not an AEB
+            # bracket (a panorama sweep or same-exposure burst). Leave
+            # every frame alone rather than picking a "best" one.
+            for fr in g:
+                fr.action = "keep"
+            excluded_bursts.append(ExcludedBurst(frames=g, spread_ratio=spread_ratio))
+            continue
+
         set_idx += 1
         bset = BracketSet(index=set_idx, frames=g)
 
@@ -326,7 +361,6 @@ def scan_folder(
         for fr in g:
             fr.action = "keep" if fr is keeper else "move"
 
-        brightest_val = max(fr.mean_brightness for fr in g)
         bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
         bracket_sets.append(bset)
 
@@ -335,12 +369,15 @@ def scan_folder(
 
     result.bracket_sets = bracket_sets
     result.singles = singles
+    result.excluded_bursts = excluded_bursts
     result.html_path = folder / REPORT_HTML_NAME
     result.json_path = folder / DECISIONS_JSON_NAME
     build_report(result)
     if progress_cb:
+        excluded_note = f", {len(excluded_bursts)} pano/burst group(s) left alone" if excluded_bursts else ""
         progress_cb(
             f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} single file(s) left alone"
+            f"{excluded_note}"
         )
     return result
 
@@ -354,8 +391,10 @@ def build_report(result: ScanResult) -> None:
 
     decisions = {"_comment": (
         "Edit \"action\" to \"keep\" or \"move\" for any frame you want to "
-        "flip, then re-apply. Do not edit set numbers or paths."
-    ), "sets": []}
+        "flip, then re-apply. Do not edit set numbers or paths. "
+        "excluded_bursts are left as \"keep\" and not touched by apply -- "
+        "edit their frames' actions too if you actually want to cull one."
+    ), "sets": [], "excluded_bursts": []}
 
     rows_html = []
     for bset in sets:
@@ -427,8 +466,39 @@ def build_report(result: ScanResult) -> None:
           <ul>{names}</ul>
         </div>"""
 
+    excluded_html = ""
+    if result.excluded_bursts:
+        burst_blocks = []
+        for burst in result.excluded_bursts:
+            decisions["excluded_bursts"].append({
+                "spread_ratio": round(burst.spread_ratio, 2),
+                "frames": [
+                    {"path": str(fr.path.name), "mean_brightness": round(fr.mean_brightness, 1)}
+                    for fr in burst.frames
+                ],
+            })
+            thumbs_html = ""
+            for fr in burst.frames:
+                thumbs_html += f"""
+                <div class="frame">
+                  <img src="{fr.thumb_rel}" style="border:4px solid #666">
+                  <div class="label" style="color:#999">left alone</div>
+                  <div class="meta">{fr.path.name}<br>brightness {fr.mean_brightness:.0f}</div>
+                </div>"""
+            burst_blocks.append(f"""
+            <div class="bracket-set">
+              <h3>{len(burst.frames)} frames shot close together, exposure barely varies
+                ({burst.spread_ratio:.2f}&times; spread)</h3>
+              <div class="excluded-note">Grouped by timing, but this isn\u2019t an exposure bracket \u2014
+                probably a panorama sweep or a locked-exposure burst. Nothing here was touched; if any
+                of these really are redundant takes, cull them yourself.</div>
+              <div class="frames">{thumbs_html}</div>
+            </div>""")
+        excluded_html = "".join(burst_blocks)
+
     n_sets = len(sets)
     n_hard = result.n_hard
+    n_excluded = len(result.excluded_bursts)
 
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Bracket cleanup report</title>
@@ -445,6 +515,7 @@ h1 {{ font-size: 1.4em; }}
 .merged-note {{ background:#13324a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .hard-note {{ background:#4a1313; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .blur-note {{ background:#4a3413; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.excluded-note {{ background:#2a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
 .singles ul {{ columns:3; font-size:.85em; }}
 </style></head>
@@ -455,11 +526,13 @@ h1 {{ font-size: 1.4em; }}
   {result.n_move} frame(s) proposed for the holding folder &middot;
   {len(singles)} single (non-bracket) file(s) left untouched
   {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
+  {f" &middot; <b>{n_excluded} time-clustered group(s) left alone (likely panorama/burst)</b>" if n_excluded else ""}
   <br><br>
   Nothing has been moved yet. Review below, edit <code>{DECISIONS_JSON_NAME}</code>
   if you want to flip any pick, then apply.
 </div>
 {''.join(rows_html)}
+{excluded_html}
 {singles_html}
 </body></html>"""
 
@@ -479,10 +552,14 @@ def write_index(root: Path, scan_results: list) -> Optional[Path]:
     for r in sorted(with_sets, key=lambda r: str(r.folder)):
         rel = os.path.relpath(r.html_path, root)
         hard = f' &middot; <b style="color:#e57373">{r.n_hard} hard</b>' if r.n_hard else ""
+        excluded = (
+            f' &middot; <b style="color:#c9a227">{len(r.excluded_bursts)} pano/burst</b>'
+            if r.excluded_bursts else ""
+        )
         rows.append(
             f'<tr><td><a href="{rel}">{r.folder.relative_to(root) if r.folder != root else "."}</a></td>'
             f'<td>{len(r.bracket_sets)} set(s)</td><td>{len(r.singles)} single(s)</td>'
-            f'<td>{r.n_move} to move{hard}</td></tr>'
+            f'<td>{r.n_move} to move{hard}{excluded}</td></tr>'
         )
 
     html = f"""<!DOCTYPE html>

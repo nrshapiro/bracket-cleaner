@@ -205,3 +205,83 @@ def test_write_apply_log_csv_writes_entries(tmp_path):
     assert log_path.exists()
     text = log_path.read_text(encoding="utf-8")
     assert "a.raf" in text
+
+
+def test_real_bracket_spread_clears_min_ratio():
+    # Real AEB values from the Thacher test shoot -- every genuine bracket
+    # must clear MIN_BRACKET_SPREAD_RATIO or it would wrongly get excluded.
+    for brightnesses in (
+        [3.9, 7.7, 15.4, 29.0, 50.4],
+        [31.2, 60.1, 90.4, 118.3, 146.5],
+        [9.1, 20.3, 40.2, 60.5, 88.6],
+    ):
+        ratio = max(brightnesses) / min(brightnesses)
+        assert ratio >= core.MIN_BRACKET_SPREAD_RATIO
+
+
+def test_panorama_burst_spread_falls_under_min_ratio():
+    # Real values from the Elk Lake panorama that exposed this bug:
+    # XT1A9508/9509/9510, shot 2-4s apart, locked exposure.
+    brightnesses = [66.9, 72.1, 72.5]
+    ratio = max(brightnesses) / min(brightnesses)
+    assert ratio < core.MIN_BRACKET_SPREAD_RATIO
+
+
+def test_scan_folder_excludes_panorama_burst_from_bracket_sets(tmp_path, monkeypatch):
+    """End-to-end reproduction of the real bug: three RAF frames shot 2-4s
+    apart with near-identical brightness (an in-camera panorama sweep, the
+    exact Elk Lake case Neil hit) must NOT be turned into a bracket set --
+    nothing in it may be marked "move"."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["XT1A9508.RAF", "XT1A9509.RAF", "XT1A9510.RAF"]
+    mtimes = [1474852356.0, 1474852360.0, 1474852362.0]
+    brightnesses = [66.9, 72.1, 72.5]  # real Elk Lake pano values
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b)
+        for n, t, b in zip(names, mtimes, brightnesses)
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert result.bracket_sets == []
+    assert len(result.excluded_bursts) == 1
+    burst = result.excluded_bursts[0]
+    assert {fr.path.name for fr in burst.frames} == set(names)
+    assert all(fr.action == "keep" for fr in burst.frames)
+    assert result.n_move == 0
+
+
+def test_scan_folder_still_treats_real_bracket_as_a_set(tmp_path, monkeypatch):
+    """Sanity check alongside the panorama-exclusion test: a genuine
+    exposure ramp shot in the same time window still becomes a bracket
+    set with one keeper and the rest marked "move"."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = [f"f{i}.raf" for i in range(5)]
+    brightnesses = [3.9, 7.7, 15.4, 29.0, 50.4]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b, clip_hi=(c))
+        for i, (n, b, c) in enumerate(zip(names, brightnesses, [0.0, 0.0, 0.5, 2.0, 15.0]))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert result.excluded_bursts == []
+    assert len(result.bracket_sets) == 1
+    assert result.n_move == 4
+    assert result.n_keep == 1

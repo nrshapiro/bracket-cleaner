@@ -105,6 +105,9 @@ def main(argv=None) -> int:
     n_hard = sum(r.n_hard for r in scan_results)
     if n_hard:
         print(f"{n_hard} set(s) flagged for manual HDR merge.")
+    n_excluded = sum(len(r.excluded_bursts) for r in scan_results)
+    if n_excluded:
+        print(f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst).")
     if index_path:
         print(f"Index: {index_path}")
     else:
