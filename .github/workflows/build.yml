@@ -89,7 +89,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download" -OutFile exiftool.zip -UserAgent "Mozilla/5.0"
+          curl.exe -L -f --retry 3 --retry-delay 5 -A "Mozilla/5.0" -o exiftool.zip "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download"
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download exiftool (exit code $LASTEXITCODE)" }
           Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
           $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
           if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
@@ -150,7 +151,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download" -OutFile exiftool.zip -UserAgent "Mozilla/5.0"
+          curl.exe -L -f --retry 3 --retry-delay 5 -A "Mozilla/5.0" -o exiftool.zip "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download"
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download exiftool (exit code $LASTEXITCODE)" }
           Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
           $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
           if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
