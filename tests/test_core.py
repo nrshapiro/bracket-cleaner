@@ -177,6 +177,34 @@ def test_apply_folder_moves_marked_frames_and_sidecars(tmp_path):
     assert (holding / "move2.raf").exists()
 
 
+def test_apply_folder_moves_non_xmp_sidecar_too(tmp_path):
+    # Generalized sidecar handling: any extension in SIDECAR_EXTS travels
+    # with its frame, not just .xmp -- here a DxO PhotoLab .dop sidecar.
+    folder = tmp_path / "shoot"
+    move1 = touch(folder / "move1.raf", b"move1-data")
+    move1_dop = touch(folder / "move1.dop", b"dop-data")
+
+    decisions = {
+        "_comment": "test",
+        "sets": [{
+            "set": 1,
+            "merged_file": None,
+            "needs_manual_hdr_merge": False,
+            "frames": [{"path": "move1.raf", "action": "move"}],
+        }],
+    }
+    (folder / core.DECISIONS_JSON_NAME).write_text(json.dumps(decisions), encoding="utf-8")
+
+    result = core.apply_folder(folder, holding_name="_Culls")
+
+    assert result.moved == 2  # move1.raf + move1.dop
+    assert not move1.exists()
+    assert not move1_dop.exists()
+    holding = folder / "_Culls"
+    assert (holding / "move1.raf").exists()
+    assert (holding / "move1.dop").exists()
+
+
 def test_apply_folder_returns_none_when_no_decisions_file(tmp_path):
     folder = tmp_path / "empty"
     folder.mkdir()

@@ -28,8 +28,9 @@ WORKFLOW
    really want to discard that individual frame too.
 
 3. Apply: moves every frame marked "move" into a holding folder (default
-   "_BracketCulls", created alongside the decisions file). Sidecar .xmp
-   files travel with their RAW file automatically.
+   "_BracketCulls", created alongside the decisions file). Sidecar files
+   (same base name, different extension -- .xmp and others, see
+   SIDECAR_EXTS) travel with their RAW file automatically.
 
 Scanning a folder tree (recurse=True) treats every subfolder that
 contains RAW files as its own independent shoot: bracket sets are never
@@ -695,6 +696,26 @@ a {{ color: #80cbc4; }}
     return index_path
 
 
+# Sidecar-file extensions that travel with a RAW frame when it's moved
+# to holding -- matched by same base name, different extension (so
+# "XT1A6789.RAF" pulls "XT1A6789.xmp" along with it, not "XT1A6789.acr"
+# unless that's also present). .xmp is confirmed (Lightroom Classic /
+# Adobe Camera Raw develop settings). The rest are other raw-processor
+# sidecar formats that are harmless to check for even if never used --
+# a missing file is just skipped. Extend this set for anything else.
+SIDECAR_EXTS = {
+    ".xmp",   # Lightroom Classic / Adobe Camera Raw develop settings
+    ".acr",   # not a format I recognize by this name -- confirm with
+              # Neil what writes it, kept here since checking costs
+              # nothing when it's absent
+    ".dop",   # DxO PhotoLab
+    ".pp3",   # RawTherapee
+    ".on1",   # ON1 Photo RAW
+    ".aae",   # Apple Photos edit sidecar (iPhone-originated images)
+    ".thm",   # thumbnail sidecar some cameras write
+}
+
+
 def apply_folder(
     folder: Path,
     holding_name: str = DEFAULT_HOLDING_FOLDER,
@@ -720,9 +741,10 @@ def apply_folder(
                 continue
             holding.mkdir(exist_ok=True)
             targets = [src]
-            sidecar = src.with_suffix(".xmp")
-            if sidecar.exists():
-                targets.append(sidecar)
+            for ext in SIDECAR_EXTS:
+                sidecar = src.with_suffix(ext)
+                if sidecar.exists():
+                    targets.append(sidecar)
             for t in targets:
                 dest = holding / t.name
                 try:
