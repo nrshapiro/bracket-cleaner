@@ -79,23 +79,33 @@ jobs:
           pip install pyinstaller
 
       - name: Download and stage exiftool (for EXIF focal-length reads)
-        # Downloads the official Windows standalone exiftool.exe and copies
-        # it (flattened into its own folder, regardless of the zip's
-        # internal layout) so --add-data below bundles it at a known path;
-        # core.py's _find_exiftool() looks for it at
-        # <frozen app>/exiftool_bin/exiftool.exe at runtime. See
-        # read_focal_lengths_batch's docstring -- exifread (the previous
-        # approach) can't parse Fuji RAF files at all; exiftool can.
+        # Gets the real Windows exiftool.exe (+ its exiftool_files support
+        # DLLs -- it's a Perl program, not a standalone binary, so both
+        # have to be bundled together) from the exiftool-vendored.exe npm
+        # package, via `npm pack` rather than `npm install`, so nothing
+        # here depends on node_modules or a package.json existing in this
+        # repo. Fetched from npm's own registry/CDN rather than directly
+        # from SourceForge: SourceForge returned a flat 403 to a direct
+        # curl/Invoke-WebRequest download from this runner (confirmed by
+        # trying both), which looks like anti-automation blocking on
+        # datacenter IPs rather than anything fixable on our end.
+        # --add-data below bundles the whole staged folder (exe + support
+        # files) at a known path; core.py's _find_exiftool() looks for it
+        # at <frozen app>/exiftool_bin/exiftool.exe at runtime. See
+        # read_focal_lengths_batch's docstring -- exifread (the approach
+        # before this one) can't parse Fuji RAF files at all; exiftool can.
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          curl.exe -L -f --retry 3 --retry-delay 5 -A "Mozilla/5.0" -o exiftool.zip "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download"
-          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download exiftool (exit code $LASTEXITCODE)" }
-          Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
-          $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
+          npm pack exiftool-vendored.exe --silent
+          if ($LASTEXITCODE -ne 0) { throw "npm pack exiftool-vendored.exe failed (exit code $LASTEXITCODE)" }
+          $tgz = Get-ChildItem -Filter "exiftool-vendored.exe-*.tgz" | Select-Object -First 1
+          if (-not $tgz) { throw "npm pack did not produce an exiftool-vendored.exe tarball" }
+          tar -xzf $tgz.FullName
+          if ($LASTEXITCODE -ne 0) { throw "extracting $($tgz.Name) failed (exit code $LASTEXITCODE)" }
           New-Item -ItemType Directory -Path exiftool_stage | Out-Null
-          Copy-Item $exe.FullName (Join-Path "exiftool_stage" "exiftool.exe")
+          Copy-Item -Recurse -Path "package\bin\*" -Destination exiftool_stage
+          if (-not (Test-Path (Join-Path exiftool_stage "exiftool.exe"))) { throw "exiftool.exe not found after extracting the npm package" }
 
       - name: Build bracket-cleaner.exe
         # Built from src/run_bracket_cleaner.py, not cli.py directly:
@@ -147,17 +157,22 @@ jobs:
           pip install pyinstaller
 
       - name: Download and stage exiftool (for EXIF focal-length reads)
-        # See the same step in the build-cli job above for why.
+        # See the same step in the build-cli job above for why (npm's own
+        # registry/CDN instead of a direct SourceForge download, which got
+        # a flat 403 -- looked like anti-automation blocking on datacenter
+        # IPs -- from this runner).
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          curl.exe -L -f --retry 3 --retry-delay 5 -A "Mozilla/5.0" -o exiftool.zip "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download"
-          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download exiftool (exit code $LASTEXITCODE)" }
-          Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
-          $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
+          npm pack exiftool-vendored.exe --silent
+          if ($LASTEXITCODE -ne 0) { throw "npm pack exiftool-vendored.exe failed (exit code $LASTEXITCODE)" }
+          $tgz = Get-ChildItem -Filter "exiftool-vendored.exe-*.tgz" | Select-Object -First 1
+          if (-not $tgz) { throw "npm pack did not produce an exiftool-vendored.exe tarball" }
+          tar -xzf $tgz.FullName
+          if ($LASTEXITCODE -ne 0) { throw "extracting $($tgz.Name) failed (exit code $LASTEXITCODE)" }
           New-Item -ItemType Directory -Path exiftool_stage | Out-Null
-          Copy-Item $exe.FullName (Join-Path "exiftool_stage" "exiftool.exe")
+          Copy-Item -Recurse -Path "package\bin\*" -Destination exiftool_stage
+          if (-not (Test-Path (Join-Path exiftool_stage "exiftool.exe"))) { throw "exiftool.exe not found after extracting the npm package" }
 
       - name: Build Bracket-Cleaner-GUI.exe
         # Built from src/run_bracket_cleaner_gui.py for the same reason
