@@ -77,6 +77,17 @@ def main(argv=None) -> int:
              "a real bracket -- turning this on risks moving real panorama source frames to holding, "
              "so review the report's flagged 'close-exposure' sets before applying",
     )
+    ap.add_argument(
+        "--split-on-content-change", action="store_true",
+        help="Experimental: also split a group the moment two adjacent frames look like different "
+             "scenes entirely (not just a different exposure), using a cheap scene-similarity hash. "
+             "Not yet tuned against real shoots -- verify the results before relying on it.",
+    )
+    ap.add_argument(
+        "--flag-content-mismatch", action="store_true",
+        help="Experimental: leave every group intact, but flag one in the report if any two of its "
+             "frames look like different scenes -- a hint to double-check it, nothing is changed.",
+    )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
@@ -86,7 +97,7 @@ def main(argv=None) -> int:
         return 1
 
     if args.cleanup:
-        cleanup_folders = core.discover_cleanup_folders(folder, args.recurse)
+        cleanup_folders = core.discover_cleanup_folders(folder, args.recurse, args.holding_folder)
         index_path = folder / core.INDEX_HTML_NAME
         has_index = args.recurse and index_path.exists()
         if not cleanup_folders and not has_index:
@@ -124,7 +135,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.apply:
-        decision_folders = core.discover_decision_folders(folder, args.recurse)
+        decision_folders = core.discover_decision_folders(folder, args.recurse, args.holding_folder)
         if not decision_folders:
             scope = "folder or its subfolders" if args.recurse else "folder"
             print(f"No {core.DECISIONS_JSON_NAME} found in that {scope} -- scan first (without --apply).",
@@ -154,13 +165,15 @@ def main(argv=None) -> int:
             print(f"Log saved to: {log_path}")
         return 0
 
-    shoot_folders = core.discover_shoot_folders(folder, args.recurse)
+    shoot_folders = core.discover_shoot_folders(folder, args.recurse, args.holding_folder)
     scan_results = []
     skipped_scan_count = 0
     for f in shoot_folders:
         r = core.scan_folder(
             f, args.gap, args.recoverable_clip, progress_cb=print,
             tiebreak_close_groups=args.tiebreak_close_groups,
+            split_on_content_hash=args.split_on_content_change,
+            flag_content_hash_mismatch=args.flag_content_mismatch,
         )
         if r.skipped:
             skipped_scan_count += 1

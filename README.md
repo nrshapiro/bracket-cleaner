@@ -197,6 +197,41 @@ frame number, e.g. `XT1A` vs `N71K`, plus the extension) splits the
 group first, even when the mixed brightness values would otherwise
 look like a plausible bracket ramp.
 
+### Focal length also splits groups
+
+A real AEB bracket is never shot mid-zoom, so a change in focal length
+between adjacent frames splits a group the same way a camera or
+orientation change does. Focal length is read straight from the file's
+EXIF block (not through a full raw-sensor decode), and a frame whose
+focal length can't be read is never treated as "different" from its
+neighbors — this check only ever acts when both frames' values are
+actually known.
+
+### Rescans reuse unchanged scores, and run on multiple files at once
+
+Scoring a frame (decoding its embedded preview, computing sharpness and
+clipping) now runs on a small thread pool instead of one file at a
+time. A rescan of an already-reviewed folder also skips re-decoding any
+file whose modification time and size haven't changed since the last
+scan (and whose thumbnail is still on disk) — only files that are new
+or have actually changed get re-scored.
+
+### Experimental: scene-content checks
+
+Two independent, off-by-default checks compare a cheap scene-similarity
+signature between adjacent frames, to catch the case where two visually
+unrelated shots get grouped together purely because they were taken
+close together in time with similar exposure:
+
+- `--split-on-content-change` cuts a new group the moment two adjacent
+  frames look like different scenes.
+- `--flag-content-mismatch` leaves every group intact, but flags one in
+  the report if any two of its frames look too different — a prompt to
+  double-check it, nothing is changed automatically.
+
+Both are available as checkboxes in the GUI too. Neither has been
+tuned against real shoots yet — try them and see.
+
 ### Command line
 
 ```

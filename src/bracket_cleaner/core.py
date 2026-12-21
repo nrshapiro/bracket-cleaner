@@ -54,6 +54,7 @@ also written at the root when there's more than one.
 
 from __future__ import annotations
 
+import concurrent.futures
 import csv
 import io
 import json
@@ -66,6 +67,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
+import exifread
 import numpy as np
 import rawpy
 from PIL import Image
@@ -156,6 +158,15 @@ ORIENTATION_ROTATE_FOR_FLIP = {
     6: Image.Transpose.ROTATE_270,
 }
 
+# A pairwise Hamming distance (out of 64 bits) above this between two
+# frames' content_hash is treated as "probably a different scene", not
+# just a different exposure -- used by group_into_sets'
+# split_on_content_hash option and scan_folder's flag_content_hash_mismatch
+# option. Picked as a reasonable starting point, NOT yet verified against
+# real-world shoots -- tune this once you've tried it on your own folders;
+# see content_hash_of's docstring for the hashing scheme itself.
+CONTENT_HASH_SPLIT_THRESHOLD = 20
+
 ProgressCB = Optional[Callable[[str], None]]
 
 
@@ -172,6 +183,8 @@ class Frame:
     action: str = "move"          # "keep" or "move" -- default until scored
     reason: str = ""
     orientation: str = "landscape"   # "landscape" or "portrait" -- see score_frame
+    focal_length_mm: Optional[float] = None   # see read_focal_length_mm; None if unreadable
+    content_hash: int = 0          # see content_hash_of -- 0 before scoring
 
 
 @dataclass
@@ -187,6 +200,11 @@ class BracketSet:
     # report rather than looking like an ordinary confident pick.
     close_exposure: bool = False
     spread_ratio: float = 1.0
+    # True when flag_content_hash_mismatch found two frames in this set
+    # whose content looks too different to be the same scene -- the set
+    # is left intact (nothing is excluded or re-grouped), just flagged
+    # for you to double-check in the report.
+    content_hash_flag: bool = False
 
 
 @dataclass
@@ -302,25 +320,85 @@ def find_raw_files(folder: Path):
     return raws, merges
 
 
-def discover_shoot_folders(root: Path, recurse: bool) -> list:
+def _skip_walk_dir(name: str, holding_name: str) -> bool:
+    """True if a subfolder name should never be walked into as its own
+    shoot/cleanup/decisions target -- this tool's own thumbs/report output
+    (the "_bracket" prefix), dotfolders, and -- explicitly, by name, not
+    just by a naming-convention coincidence -- the actual configured
+    holding folder, default or custom. Relying on the "_bracket" prefix
+    alone only happened to work for the default holding-folder name
+    ("_BracketCulls" lowercases to "_bracketculls", which does start with
+    "_bracket"); a custom --holding-folder name that doesn't start with
+    "_bracket" was NOT excluded before this, so a recursive re-scan could
+    wrongly treat already-culled photos sitting in it as their own fresh
+    shoot folder."""
+    lname = name.lower()
+    return lname.startswith("_bracket") or lname == holding_name.lower() or name.startswith(".")
+
+
+def discover_shoot_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
     """Folders to treat as independent shoots: root itself, plus every
     subfolder (recurse=True) that directly contains at least one RAW file.
-    The holding folder and any thumbs folder are always skipped so a
-    re-scan never tries to treat its own output as a shoot."""
+    The holding folder (by its actual configured name) and any thumbs
+    folder are always skipped so a re-scan never tries to treat its own
+    output, or already-culled photos, as a fresh shoot."""
     root = root.resolve()
     if not recurse:
         return [root]
 
     folders = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d for d in dirnames
-            if not d.lower().startswith("_bracket") and not d.startswith(".")
-        ]
+        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
         p = Path(dirpath)
         if any(Path(name).suffix.lower() in RAW_EXTS for name in filenames):
             folders.append(p)
     return sorted(folders)
+
+
+def read_focal_length_mm(path: Path) -> Optional[float]:
+    """Cheap EXIF-only focal length read -- deliberately NOT rawpy's
+    raw.other.focal_length, which triggers LibRaw's full raw-sensor
+    unpack (self.p.unpack()) just to expose that one field, a genuinely
+    expensive extra step beyond the embedded-thumbnail read score_frame
+    already does (confirmed by reading rawpy's own _rawpy.pyx source).
+    exifread reads EXIF straight from the file header instead, without
+    touching raw sensor data. Not yet verified against Neil's actual Fuji
+    RAF / Nikon NEF / Olympus ORF files -- returns None (never raises) on
+    any read failure or missing tag, so an unsupported/unreadable file
+    just means this grouping signal is skipped for it, never a wrong
+    split or a wrongly merged group."""
+    try:
+        with open(path, "rb") as fh:
+            tags = exifread.process_file(fh, details=False, stop_tag="EXIF FocalLength")
+        tag = tags.get("EXIF FocalLength")
+        if tag is None or not tag.values:
+            return None
+        val = tag.values[0]
+        if hasattr(val, "num") and hasattr(val, "den") and val.den:
+            return float(val.num) / float(val.den)
+        return float(val)
+    except Exception:
+        return None
+
+
+def content_hash_of(gray: np.ndarray) -> int:
+    """Cheap average-hash scene signature computed from the grayscale
+    array score_frame already decoded -- no extra image read. Downsamples
+    to 8x8, thresholds each cell against the whole-image mean, and packs
+    the 64 yes/no bits into one int. Two frames whose hashes differ in
+    only a few bits are probably the same scene at a different exposure;
+    a large hamming_distance says the composition changed outright (see
+    CONTENT_HASH_SPLIT_THRESHOLD)."""
+    small = cv2.resize(gray, (8, 8), interpolation=cv2.INTER_AREA)
+    avg = small.mean()
+    h = 0
+    for v in small.flatten():
+        h = (h << 1) | int(v > avg)
+    return h
+
+
+def hamming_distance(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
 
 
 def score_frame(path: Path):
@@ -344,6 +422,7 @@ def score_frame(path: Path):
     if rotate is not None:
         img = img.transpose(rotate)
     f.orientation = "portrait" if flip in (5, 6) else "landscape"
+    f.focal_length_mm = read_focal_length_mm(path)
 
     arr = np.array(img)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -352,6 +431,7 @@ def score_frame(path: Path):
     f.mean_brightness = float(gray.mean())
     f.clip_hi_pct = float((gray >= HIGHLIGHT_THRESH).mean() * 100)
     f.clip_lo_pct = float((gray <= SHADOW_THRESH).mean() * 100)
+    f.content_hash = content_hash_of(gray)
 
     small = img.copy()
     small.thumbnail(THUMB_SIZE)
@@ -379,16 +459,25 @@ def camera_tag(path: Path) -> str:
     return f"{code.lower()}{path.suffix.lower()}"
 
 
-def group_into_sets(raws, gap_seconds: float):
+def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):
     """Group raw frames into bracket sets by capture-time proximity, then
     split further on a sudden brightness drop -- AEB brackets fired back to
     back with too little pause to separate by timestamp alone still show a
     clear ramp reset (dark end of one bracket to dark start of the next) --
     on a change of camera_tag, so two cameras' frames that happen to
-    interleave in time are never merged into one set, and on a change of
+    interleave in time are never merged into one set, on a change of
     orientation (landscape vs portrait), so a camera rotated between shots
     -- e.g. mid-panorama -- never has a portrait frame merged into an
-    otherwise-landscape set or vice versa."""
+    otherwise-landscape set or vice versa, and on a change of focal length
+    (when both frames have a readable one), since a real AEB bracket is
+    never shot mid-zoom.
+
+    split_on_content_hash: also splits whenever two adjacent frames'
+    content_hash differ by more than CONTENT_HASH_SPLIT_THRESHOLD bits --
+    i.e. they probably aren't the same scene at all, just two different
+    shots taken close together in time (see content_hash_of). Off by
+    default; experimental -- the threshold hasn't been tuned against real
+    shoots yet."""
     frames_sorted = sorted(raws, key=lambda fr: fr.mtime)
     time_runs, current = [], []
     for fr in frames_sorted:
@@ -409,7 +498,15 @@ def group_into_sets(raws, gap_seconds: float):
             )
             camera_changed = camera_tag(prev.path) != camera_tag(fr.path)
             orientation_changed = prev.orientation != fr.orientation
-            if brightness_reset or camera_changed or orientation_changed:
+            focal_changed = (
+                prev.focal_length_mm is not None and fr.focal_length_mm is not None
+                and round(prev.focal_length_mm, 1) != round(fr.focal_length_mm, 1)
+            )
+            content_changed = (
+                split_on_content_hash
+                and hamming_distance(prev.content_hash, fr.content_hash) > CONTENT_HASH_SPLIT_THRESHOLD
+            )
+            if brightness_reset or camera_changed or orientation_changed or focal_changed or content_changed:
                 sub.append(cur)
                 cur = []
             cur.append(fr)
@@ -506,7 +603,7 @@ def cleanup_folder(folder: Path) -> list:
     return removed
 
 
-def discover_cleanup_folders(root: Path, recurse: bool) -> list:
+def discover_cleanup_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
     """Folders under root that actually hold bracket-cleaner artifacts
     (a report, a decisions file, or a thumbs dir) worth cleaning up."""
     root = root.resolve()
@@ -522,10 +619,7 @@ def discover_cleanup_folders(root: Path, recurse: bool) -> list:
         return [root] if has_artifacts(root) else []
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d for d in dirnames
-            if not d.lower().startswith("_bracket") and not d.startswith(".")
-        ]
+        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
         p = Path(dirpath)
         if has_artifacts(p):
             found.append(p)
@@ -538,6 +632,8 @@ def scan_folder(
     recoverable_clip_pct: float = DEFAULT_RECOVERABLE_CLIP_PCT,
     progress_cb: ProgressCB = None,
     tiebreak_close_groups: bool = False,
+    split_on_content_hash: bool = False,
+    flag_content_hash_mismatch: bool = False,
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
@@ -560,7 +656,22 @@ def scan_folder(
     real bracket -- useful when you can see by eye that one frame in a
     close-exposure group is clearly the keeper, but it comes with the
     real risk of wrongly culling frames from an actual panorama, since
-    this tool has no way to tell the two apart by exposure alone."""
+    this tool has no way to tell the two apart by exposure alone.
+
+    split_on_content_hash / flag_content_hash_mismatch: experimental
+    scene-similarity checks (see content_hash_of). The split option cuts
+    a group the moment two adjacent frames look too different to be the
+    same scene; the flag option leaves every group intact but marks one
+    in the report if any two of its frames look too different, so you
+    can double-check it instead of trusting the auto-pick. Both off by
+    default, and independent of each other -- turn on either, both, or
+    neither.
+
+    Per-file scoring runs on a small thread pool (rawpy/cv2/numpy mostly
+    release the GIL for their C-level work), and reuses a previous scan's
+    scores for any file whose mtime/size haven't changed since (and whose
+    thumbnail JPEG is still on disk) -- a rescan of an already-reviewed
+    folder only re-decodes files that are actually new or changed."""
     folder = folder.resolve()
     existing = load_existing_decisions(folder, progress_cb)
     if existing and existing.get("skip_folder"):
@@ -578,19 +689,45 @@ def scan_folder(
 
     thumbs_dir = folder / THUMBS_DIR_NAME
     thumbs_dir.mkdir(exist_ok=True)
-    scored = []
-    for p in raws:
+    frame_cache = (existing or {}).get("frame_cache", {})
+
+    def _score_one(p: Path):
+        thumb_name = f"{p.stem}.jpg"
+        thumb_path = thumbs_dir / thumb_name
+        st = p.stat()
+        cached = frame_cache.get(p.name)
+        if (
+            cached
+            and cached.get("mtime") == st.st_mtime
+            and cached.get("size_bytes") == st.st_size
+            and thumb_path.exists()
+        ):
+            fr = Frame(
+                path=p, mtime=st.st_mtime, size_bytes=st.st_size,
+                sharpness=cached.get("sharpness", 0.0),
+                mean_brightness=cached.get("mean_brightness", 0.0),
+                clip_hi_pct=cached.get("clip_hi_pct", 0.0),
+                clip_lo_pct=cached.get("clip_lo_pct", 0.0),
+                orientation=cached.get("orientation", "landscape"),
+                focal_length_mm=cached.get("focal_length_mm"),
+                content_hash=cached.get("content_hash", 0),
+            )
+            fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
+            return fr
         scored_result = score_frame(p)
         if isinstance(scored_result, tuple):
             fr, small_img = scored_result
-            thumb_name = f"{p.stem}.jpg"
-            small_img.save(thumbs_dir / thumb_name, quality=85)
+            small_img.save(thumb_path, quality=85)
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
         else:
             fr = scored_result
-        scored.append(fr)
+        return fr
 
-    groups = group_into_sets(scored, gap_seconds)
+    max_workers = min(8, os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        scored = list(executor.map(_score_one, raws))
+
+    groups = group_into_sets(scored, gap_seconds, split_on_content_hash=split_on_content_hash)
 
     bracket_sets, singles, excluded_bursts = [], [], []
     set_idx = 0
@@ -633,6 +770,14 @@ def scan_folder(
             fr.action = "keep" if fr is keeper else "move"
 
         bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
+
+        if flag_content_hash_mismatch and len(g) > 1:
+            max_dist = max(
+                hamming_distance(a.content_hash, b.content_hash)
+                for i, a in enumerate(g) for b in g[i + 1:]
+            )
+            bset.content_hash_flag = max_dist > CONTENT_HASH_SPLIT_THRESHOLD
+
         bracket_sets.append(bset)
 
     for fr in singles:
@@ -754,6 +899,26 @@ REPORT_SCRIPT = """
   const skipCbInit = document.getElementById('skip-folder-checkbox');
   if (skipCbInit) skipCbInit.addEventListener('change', recompute);
 
+  // Per-group bulk toggle: flips every frame-checkbox within one bracket
+  // set at once, so a whole panorama/burst group can be kept or moved
+  // without clicking each frame individually.
+  document.querySelectorAll('.group-all-keep').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.frame-checkbox[data-set="' + btn.dataset.set + '"]').forEach(function (cb) {
+        cb.checked = false;
+      });
+      recompute();
+    });
+  });
+  document.querySelectorAll('.group-all-move').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.frame-checkbox[data-set="' + btn.dataset.set + '"]').forEach(function (cb) {
+        cb.checked = true;
+      });
+      recompute();
+    });
+  });
+
   function setStatus(text) {
     const el = document.getElementById('save-status');
     if (el) el.textContent = text;
@@ -861,7 +1026,7 @@ def build_report(result: ScanResult) -> None:
         "already-reviewed frame's action exactly as you left it; only "
         "frames new since the last scan get a fresh default action."
     ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes,
-        "skip_folder": False}
+        "skip_folder": False, "frame_cache": {}}
 
     rows_html = []
     for bset in sets:
@@ -932,6 +1097,17 @@ def build_report(result: ScanResult) -> None:
             f'tie-break is turned on; double-check this set before applying.</div>'
             if bset.close_exposure else ""
         )
+        content_note = (
+            '<div class="content-note">Two or more frames in this set look quite different from '
+            'each other &mdash; this may actually be more than one scene grouped together by timing '
+            'alone. Double-check before applying.</div>'
+            if bset.content_hash_flag else ""
+        )
+        group_toggle = f"""
+          <div class="group-toggle">
+            <button type="button" class="group-all-keep" data-set="{bset.index}">Keep all in this set</button>
+            <button type="button" class="group-all-move" data-set="{bset.index}">Move all in this set</button>
+          </div>"""
 
         rows_html.append(f"""
         <div class="bracket-set">
@@ -939,7 +1115,9 @@ def build_report(result: ScanResult) -> None:
           {merged_note}
           {hard_note}
           {close_exposure_note}
+          {content_note}
           {blur_note}
+          {group_toggle}
           <div class="frames">{thumbs_html}</div>
         </div>""")
 
@@ -982,6 +1160,26 @@ def build_report(result: ScanResult) -> None:
             </div>""")
         excluded_html = "".join(burst_blocks)
 
+    all_scored_frames = list(singles)
+    for bset in sets:
+        all_scored_frames.extend(bset.frames)
+    for burst in result.excluded_bursts:
+        all_scored_frames.extend(burst.frames)
+    decisions["frame_cache"] = {
+        fr.path.name: {
+            "mtime": fr.mtime,
+            "size_bytes": fr.size_bytes,
+            "clip_hi_pct": round(fr.clip_hi_pct, 2),
+            "clip_lo_pct": round(fr.clip_lo_pct, 2),
+            "mean_brightness": round(fr.mean_brightness, 1),
+            "sharpness": round(fr.sharpness, 1),
+            "orientation": fr.orientation,
+            "focal_length_mm": fr.focal_length_mm,
+            "content_hash": fr.content_hash,
+        }
+        for fr in all_scored_frames
+    }
+
     n_sets = len(sets)
     n_hard = result.n_hard
     n_excluded = len(result.excluded_bursts)
@@ -1007,9 +1205,14 @@ h1 {{ font-size: 1.4em; }}
 .blur-note {{ background:#4a3413; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .excluded-note {{ background:#2a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .close-note {{ background:#3a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.content-note {{ background:#2a1a3a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
 .singles ul {{ columns:3; font-size:.85em; }}
 .cb-label {{ display:block; margin-top:.4em; font-size:.8em; cursor:pointer; }}
+.group-toggle {{ margin-bottom:.8em; }}
+.group-toggle button {{ margin-right:.6em; padding:.3em .8em; font-size:.85em; cursor:pointer;
+  background:#333; color:#eee; border:1px solid #555; border-radius:5px; }}
+.group-toggle button:hover {{ background:#444; }}
 #save-edits-btn {{ margin-top:.6em; padding:.5em 1.2em; font-size:1em; cursor:pointer;
   background:#2e7d32; color:#fff; border:none; border-radius:6px; }}
 #save-edits-btn:hover {{ background:#388e3c; }}
@@ -1165,7 +1368,7 @@ def apply_folder(
     return result
 
 
-def discover_decision_folders(root: Path, recurse: bool) -> list:
+def discover_decision_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
     """Folders under root that have a _bracket_decisions.json waiting to
     be applied."""
     root = root.resolve()
@@ -1173,10 +1376,7 @@ def discover_decision_folders(root: Path, recurse: bool) -> list:
         return [root] if (root / DECISIONS_JSON_NAME).exists() else []
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d for d in dirnames
-            if not d.lower().startswith("_bracket") and not d.startswith(".")
-        ]
+        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
         if DECISIONS_JSON_NAME in filenames:
             found.append(Path(dirpath))
     return sorted(found)

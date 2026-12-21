@@ -10,15 +10,18 @@ built directly instead).
 import json
 from pathlib import Path
 
+import numpy as np
+
 from bracket_cleaner import core
 
 
 def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0,
-               orientation="landscape"):
+               orientation="landscape", focal_length_mm=None, content_hash=0):
     return core.Frame(
         path=path, mtime=mtime, mean_brightness=brightness,
         clip_hi_pct=clip_hi, clip_lo_pct=clip_lo, sharpness=sharpness,
         size_bytes=size_bytes, orientation=orientation,
+        focal_length_mm=focal_length_mm, content_hash=content_hash,
     )
 
 
@@ -799,3 +802,196 @@ def test_discover_cleanup_folders_recursive(tmp_path):
     found = core.discover_cleanup_folders(root, recurse=True)
 
     assert found == [a]
+
+
+def test_discover_shoot_folders_excludes_custom_holding_folder_name(tmp_path):
+    # A custom --holding-folder name doesn't start with "_bracket", so it
+    # was NOT excluded before this fix -- a tree re-scan would have
+    # wrongly treated already-culled photos sitting in it as a fresh shoot.
+    root = tmp_path / "root"
+    touch(root / "a.raf")
+    touch(root / "MyCulls" / "already_culled.raf")
+
+    folders = core.discover_shoot_folders(root, recurse=True, holding_name="MyCulls")
+    assert folders == [root.resolve()]
+
+    # Sanity check: without the holding_name passed, the old blind spot
+    # is still there for a non-default name (documents the bug this fixes).
+    folders_blind = core.discover_shoot_folders(root, recurse=True, holding_name="_BracketCulls")
+    assert root.resolve() / "MyCulls" in folders_blind
+
+
+def test_discover_cleanup_folders_excludes_custom_holding_folder_name(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / core.DECISIONS_JSON_NAME).write_text("{}", encoding="utf-8")
+    holding = root / "MyCulls"
+    holding.mkdir()
+    (holding / core.DECISIONS_JSON_NAME).write_text("{}", encoding="utf-8")
+
+    found = core.discover_cleanup_folders(root, recurse=True, holding_name="MyCulls")
+    assert found == [root.resolve()]
+
+
+def test_group_into_sets_splits_on_focal_length_change():
+    # Same timing/brightness/orientation, but focal length jumps mid-run
+    # -- a real AEB bracket is never shot mid-zoom, so this must split.
+    frames = [
+        make_frame(Path("f0.raf"), 0, brightness=20, focal_length_mm=50.0),
+        make_frame(Path("f1.raf"), 1, brightness=22, focal_length_mm=50.0),
+        make_frame(Path("f2.raf"), 2, brightness=24, focal_length_mm=85.0),
+        make_frame(Path("f3.raf"), 3, brightness=26, focal_length_mm=85.0),
+    ]
+    groups = core.group_into_sets(frames, gap_seconds=6.0)
+    assert [len(g) for g in groups] == [2, 2]
+
+
+def test_group_into_sets_never_splits_on_unknown_focal_length():
+    # Unreadable/missing focal length (None) on either side must never be
+    # treated as "changed" -- that would risk splitting real brackets shot
+    # on a camera/format this can't read focal length from at all.
+    frames = [
+        make_frame(Path("f0.raf"), 0, brightness=20, focal_length_mm=None),
+        make_frame(Path("f1.raf"), 1, brightness=22, focal_length_mm=50.0),
+        make_frame(Path("f2.raf"), 2, brightness=24, focal_length_mm=None),
+    ]
+    groups = core.group_into_sets(frames, gap_seconds=6.0)
+    assert [len(g) for g in groups] == [3]
+
+
+def test_read_focal_length_mm_returns_none_on_unreadable_file(tmp_path):
+    p = tmp_path / "not_a_raw.raf"
+    p.write_bytes(b"garbage, not a real image or exif block")
+    assert core.read_focal_length_mm(p) is None
+
+
+def test_content_hash_of_identical_arrays_has_zero_hamming_distance():
+    arr = np.linspace(0, 255, 64).reshape(8, 8).astype(np.uint8)
+    h1 = core.content_hash_of(arr)
+    h2 = core.content_hash_of(arr)
+    assert core.hamming_distance(h1, h2) == 0
+
+
+def test_content_hash_of_differs_for_very_different_images():
+    checkerboard = ((np.indices((8, 8)).sum(axis=0) % 2) * 255).astype(np.uint8)
+    inverse = (255 - checkerboard).astype(np.uint8)
+    h1 = core.content_hash_of(checkerboard)
+    h2 = core.content_hash_of(inverse)
+    assert core.hamming_distance(h1, h2) == 64  # every bit flips
+
+
+def test_group_into_sets_splits_on_content_hash_when_enabled():
+    frames = [
+        make_frame(Path("f0.raf"), 0, brightness=20, content_hash=0x0),
+        make_frame(Path("f1.raf"), 1, brightness=22, content_hash=0x0),
+        make_frame(Path("f2.raf"), 2, brightness=24, content_hash=0xFFFFFFFFFFFFFFFF),
+        make_frame(Path("f3.raf"), 3, brightness=26, content_hash=0xFFFFFFFFFFFFFFFF),
+    ]
+    groups = core.group_into_sets(frames, gap_seconds=6.0, split_on_content_hash=True)
+    assert [len(g) for g in groups] == [2, 2]
+
+    # Off by default -- same frames don't split without the flag.
+    groups_off = core.group_into_sets(frames, gap_seconds=6.0)
+    assert [len(g) for g in groups_off] == [4]
+
+
+def test_scan_folder_flags_group_with_mixed_content_when_enabled(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["a.raf", "b.raf"]
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        "a.raf": make_frame(folder / "a.raf", mtime=0, brightness=10, content_hash=0x0),
+        "b.raf": make_frame(folder / "b.raf", mtime=1, brightness=30, content_hash=0xFFFFFFFFFFFFFFFF),
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0, flag_content_hash_mismatch=True)
+
+    assert len(result.bracket_sets) == 1
+    assert result.bracket_sets[0].content_hash_flag is True
+
+    # Nothing was excluded or re-grouped -- just flagged.
+    assert len(result.bracket_sets[0].frames) == 2
+
+
+def test_scan_folder_reuses_cached_scores_for_unchanged_files_on_rescan(tmp_path, monkeypatch):
+    from PIL import Image
+
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    p = touch(folder / "f0.raf")
+
+    call_count = {"n": 0}
+
+    def fake_score_frame(path):
+        call_count["n"] += 1
+        st = path.stat()
+        fr = make_frame(path, mtime=st.st_mtime, brightness=20, size_bytes=st.st_size)
+        return fr, Image.new("RGB", (10, 10))
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+
+    core.scan_folder(folder, gap_seconds=6.0)
+    assert call_count["n"] == 1
+
+    # Rescan without touching the file -- cached score should be reused,
+    # score_frame must NOT be called again for it.
+    core.scan_folder(folder, gap_seconds=6.0)
+    assert call_count["n"] == 1
+
+
+def test_scan_folder_rescans_file_whose_mtime_changed(tmp_path, monkeypatch):
+    import os
+    import time
+
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    p = touch(folder / "f0.raf")
+
+    call_count = {"n": 0}
+
+    def fake_score_frame(path):
+        call_count["n"] += 1
+        st = path.stat()
+        from PIL import Image
+        fr = make_frame(path, mtime=st.st_mtime, brightness=20, size_bytes=st.st_size)
+        return fr, Image.new("RGB", (10, 10))
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    core.scan_folder(folder, gap_seconds=6.0)
+    assert call_count["n"] == 1
+
+    # Touch the file forward in time -- must be treated as changed, not cached.
+    new_time = time.time() + 5
+    os.utime(p, (new_time, new_time))
+    core.scan_folder(folder, gap_seconds=6.0)
+    assert call_count["n"] == 2
+
+
+def test_build_report_includes_group_toggle_buttons(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = [f"f{i}.raf" for i in range(5)]
+    brightnesses = [3.9, 7.7, 15.4, 29.0, 50.4]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        for i, (n, b) in enumerate(zip(names, brightnesses))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    html = result.html_path.read_text(encoding="utf-8")
+    assert 'class="group-all-keep" data-set="1"' in html
+    assert 'class="group-all-move" data-set="1"' in html

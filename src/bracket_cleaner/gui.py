@@ -43,17 +43,23 @@ class ScanWorker(QObject):
     failed = pyqtSignal(str)
 
     def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float,
-                 tiebreak_close_groups: bool = False):
+                 holding_folder: str = core.DEFAULT_HOLDING_FOLDER,
+                 tiebreak_close_groups: bool = False,
+                 split_on_content_hash: bool = False,
+                 flag_content_hash_mismatch: bool = False):
         super().__init__()
         self.folder = folder
         self.recurse = recurse
         self.gap = gap
         self.recoverable_clip = recoverable_clip
+        self.holding_folder = holding_folder
         self.tiebreak_close_groups = tiebreak_close_groups
+        self.split_on_content_hash = split_on_content_hash
+        self.flag_content_hash_mismatch = flag_content_hash_mismatch
 
     def run(self):
         try:
-            shoot_folders = core.discover_shoot_folders(self.folder, self.recurse)
+            shoot_folders = core.discover_shoot_folders(self.folder, self.recurse, self.holding_folder)
             if not shoot_folders:
                 self.progress.emit("No RAW capture files found.")
                 self.finished.emit([], None, 0)
@@ -64,6 +70,8 @@ class ScanWorker(QObject):
                 r = core.scan_folder(
                     f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
                     tiebreak_close_groups=self.tiebreak_close_groups,
+                    split_on_content_hash=self.split_on_content_hash,
+                    flag_content_hash_mismatch=self.flag_content_hash_mismatch,
                 )
                 if r.skipped:
                     skipped_count += 1
@@ -80,14 +88,15 @@ class CleanupWorker(QObject):
     finished = pyqtSignal(int, int)   # folders cleaned, items removed
     failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, recurse: bool):
+    def __init__(self, folder: Path, recurse: bool, holding_folder: str = core.DEFAULT_HOLDING_FOLDER):
         super().__init__()
         self.folder = folder
         self.recurse = recurse
+        self.holding_folder = holding_folder
 
     def run(self):
         try:
-            cleanup_folders = core.discover_cleanup_folders(self.folder, self.recurse)
+            cleanup_folders = core.discover_cleanup_folders(self.folder, self.recurse, self.holding_folder)
             index_path = self.folder / core.INDEX_HTML_NAME
             has_index = self.recurse and index_path.exists()
             if not cleanup_folders and not has_index:
@@ -122,7 +131,7 @@ class ApplyWorker(QObject):
 
     def run(self):
         try:
-            decision_folders = core.discover_decision_folders(self.folder, self.recurse)
+            decision_folders = core.discover_decision_folders(self.folder, self.recurse, self.holding_folder)
             if not decision_folders:
                 self.progress.emit("Nothing to apply -- scan first.")
                 self.finished.emit([], None)
@@ -188,6 +197,25 @@ class MainWindow(QMainWindow):
             "bracket. Useful when you can see by eye that one frame is clearly the keeper, but if "
             "the group actually is a panorama this will wrongly move its other frames to holding -- "
             "always check the report's flagged 'close-exposure' sets before applying."
+        )
+
+        self.split_content_cb = QCheckBox(
+            "Split groups on scene-content change too (experimental)"
+        )
+        self.split_content_cb.setChecked(bool(last.get("split_on_content_hash", False)))
+        self.split_content_cb.setToolTip(
+            "When two adjacent frames in a time-clustered group look like different scenes entirely "
+            "(not just a different exposure), cut a new group there instead of merging them -- uses a "
+            "cheap scene-similarity hash. Experimental: not yet tuned against real shoots."
+        )
+
+        self.flag_content_cb = QCheckBox(
+            "Flag groups that may mix more than one scene (experimental)"
+        )
+        self.flag_content_cb.setChecked(bool(last.get("flag_content_hash_mismatch", False)))
+        self.flag_content_cb.setToolTip(
+            "Leaves every group intact, but flags one in the report if any two of its frames look like "
+            "different scenes -- a hint to double-check it by eye, nothing is changed automatically."
         )
 
         settings_row = QHBoxLayout()
@@ -256,6 +284,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(source_row)
         layout.addWidget(self.recurse_cb)
         layout.addWidget(self.tiebreak_cb)
+        layout.addWidget(self.split_content_cb)
+        layout.addWidget(self.flag_content_cb)
         layout.addLayout(settings_row)
         layout.addLayout(run_row)
         layout.addWidget(self.progress_bar)
@@ -285,7 +315,23 @@ class MainWindow(QMainWindow):
         )
 
     def browse_source(self):
-        folder = QFileDialog.getExistingDirectory(self, "Choose folder to scan")
+        # Default to one level up from whatever's currently in the field
+        # (handy when working through a group of sibling folders one at a
+        # time), falling back to the last folder actually scanned, instead
+        # of always starting at the program's own home folder.
+        start_dir = ""
+        current = self.source_edit.text().strip()
+        if current:
+            p = Path(current)
+            if p.is_dir():
+                start_dir = str(p.parent) if p.parent.is_dir() else str(p)
+        if not start_dir:
+            saved = config.load_config().get("source", "")
+            if saved:
+                sp = Path(saved)
+                if sp.is_dir():
+                    start_dir = str(sp.parent) if sp.parent.is_dir() else str(sp)
+        folder = QFileDialog.getExistingDirectory(self, "Choose folder to scan", start_dir)
         if folder:
             self.source_edit.setText(folder)
 
@@ -296,13 +342,17 @@ class MainWindow(QMainWindow):
         clip = self.clip_spin.value()
         holding = self.holding_edit.text().strip() or core.DEFAULT_HOLDING_FOLDER
         tiebreak = self.tiebreak_cb.isChecked()
-        return folder, recurse, gap, clip, holding, tiebreak
+        split_content = self.split_content_cb.isChecked()
+        flag_content = self.flag_content_cb.isChecked()
+        return folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content
 
-    def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak):
+    def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content):
         config.save_config(
             source=str(folder), recurse=recurse, gap=gap,
             recoverable_clip=clip, holding_folder=holding,
             tiebreak_close_groups=tiebreak,
+            split_on_content_hash=split_content,
+            flag_content_hash_mismatch=flag_content,
         )
 
     def _start_busy(self):
@@ -319,16 +369,16 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
 
     def start_scan(self):
-        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
         self._scan_root = folder
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = ScanWorker(folder, recurse, gap, clip, tiebreak)
+        self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -410,7 +460,7 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def start_apply(self):
-        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
@@ -424,7 +474,7 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
         self._start_busy()
         self.apply_btn.setEnabled(False)
 
@@ -476,12 +526,12 @@ class MainWindow(QMainWindow):
         )
 
     def start_cleanup(self):
-        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
 
-        cleanup_folders = core.discover_cleanup_folders(folder, recurse)
+        cleanup_folders = core.discover_cleanup_folders(folder, recurse, holding)
         index_path = folder / core.INDEX_HTML_NAME
         has_index = recurse and index_path.exists()
         if not cleanup_folders and not has_index:
@@ -502,11 +552,11 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = CleanupWorker(folder, recurse)
+        self.worker = CleanupWorker(folder, recurse, holding)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
