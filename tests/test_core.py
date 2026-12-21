@@ -387,3 +387,68 @@ def test_tiebreak_close_groups_on_picks_a_keeper(tmp_path, monkeypatch):
     assert bset.close_exposure is True
     assert result.n_move == 2
     assert result.n_keep == 1
+
+
+def test_is_merge_output_detects_chained_hdr_pano_suffix():
+    # Neil's real naming for a multi-stop HDR panorama: several triple
+    # brackets stitched into one output, named after the first frame.
+    assert core.is_merge_output(Path("20161025 Thacher Park XT1A6789-HDR-Pano.dng"))
+    assert core.is_merge_output(Path("name.6253-HDR.dng"))
+    assert not core.is_merge_output(Path("20161025 Thacher Park XT1A6789.RAF"))
+
+
+def test_find_raw_files_recognizes_tif_and_jpg_merge_markers(tmp_path):
+    # Neil: HDR-Pano outputs are "as a dng, tif, or jpeg" -- only .dng is
+    # a RAW_EXTS format, so .tif/.jpg markers need their own path.
+    folder = tmp_path
+    touch(folder / "a.raf")
+    touch(folder / "a-HDR-Pano.tif")
+    touch(folder / "b-HDR-Pano.jpg")
+    touch(folder / "unrelated-export.jpg")  # no merge suffix -- ignored
+    raws, merges = core.find_raw_files(folder)
+    assert [p.name for p in raws] == ["a.raf"]
+    assert {p.name for p in merges} == {"a-HDR-Pano.tif", "b-HDR-Pano.jpg"}
+
+
+def test_frame_number_matches_exactly_not_as_substring():
+    # frame "67" must never match inside "XT1A6789" -- the old substring
+    # check (`num in fr.path.name`) could have.
+    assert core.frame_number(Path("XT1A6789-HDR-Pano.dng")) == "6789"
+    assert core.frame_number(Path("XT1A6789.RAF")) == "6789"
+    assert core.frame_number(Path("XT1A67.RAF")) == "67"
+    assert core.frame_number(Path("XT1A67.RAF")) != core.frame_number(Path("XT1A6789.RAF"))
+
+
+def test_scan_folder_notes_hdr_pano_merge_for_fused_naming(tmp_path, monkeypatch):
+    """A real exposure bracket (3 frames, genuine ramp) whose first frame
+    already has a matching -HDR-Pano merge output sitting in the folder
+    (Neil's multi-stop panorama case) still gets its own keeper picked
+    independently -- the merge is only noted for reference."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    touch(folder / "20161025 Thacher Park XT1A6789-HDR-Pano.dng")
+    names = [
+        "20161025 Thacher Park XT1A6789.RAF",
+        "20161025 Thacher Park XT1A6790.RAF",
+        "20161025 Thacher Park XT1A6791.RAF",
+    ]
+    brightnesses = [20.0, 45.0, 90.0]
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        for i, (n, b) in enumerate(zip(names, brightnesses))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert len(result.bracket_sets) == 1
+    bset = result.bracket_sets[0]
+    assert bset.merged_file is not None
+    assert bset.merged_file.name == "20161025 Thacher Park XT1A6789-HDR-Pano.dng"
+    assert result.n_move == 2
+    assert result.n_keep == 1

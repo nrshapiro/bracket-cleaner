@@ -62,7 +62,19 @@ RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2", ".dng"}
 # frame -- e.g. "20240616 Thacher XS10.6253-HDR.dng". These are never
 # grouped into bracket sets themselves; they're matched to the set that
 # produced them.
-MERGE_SUFFIX_RE = re.compile(r"-(HDR|Pano|Panorama|Merge|Merged|Stack)\.", re.I)
+# Matches one or more chained merge-suffix words at the END of a
+# filename's stem -- "-HDR", "-Pano", or combinations like "-HDR-Pano"
+# (Neil's own naming for a multi-stop HDR panorama: several triple
+# brackets stitched and tone-mapped into one output, named after the
+# first or last original frame, e.g. "...XT1A6789-HDR-Pano.dng").
+MERGE_SUFFIX_RE = re.compile(r"(?:-(?:HDR|Pano|Panorama|Merge|Merged|Stack))+$", re.I)
+
+# A merge/pano output isn't always another RAW format (a .dng) -- it's
+# just as often a flattened .tif or .jpg once it's been through
+# panorama/HDR software. These never count as raw capture frames (an
+# ordinary unmerged bracket frame is always one of RAW_EXTS in Neil's
+# workflow), only as possible merge markers.
+MERGE_MARKER_EXTS = {".tif", ".tiff", ".jpg", ".jpeg"}
 
 THUMB_SIZE = (480, 480)
 HIGHLIGHT_THRESH = 250     # 0-255 gray value counted as "blown"
@@ -194,22 +206,40 @@ class RunSummary:
 
 
 def is_merge_output(path: Path) -> bool:
-    return bool(MERGE_SUFFIX_RE.search(path.name))
+    return bool(MERGE_SUFFIX_RE.search(path.stem))
+
+
+def frame_number(path: Path) -> Optional[str]:
+    """The trailing frame-number digits for a file, after stripping any
+    merge suffix -- lets a merge output's number be matched back to the
+    original frame it corresponds to, across either of Neil's filename
+    conventions: digits fused onto a camera code ("XT1A6789.RAF") or
+    separated by a period ("name.6253-HDR.dng"). Used as an exact match,
+    not a substring check, so e.g. frame "67" can't accidentally match
+    inside "XT1A6789"."""
+    stem = MERGE_SUFFIX_RE.sub("", path.stem)
+    m = re.search(r"(\d+)$", stem)
+    return m.group(1) if m else None
 
 
 def find_raw_files(folder: Path):
     """Split folder's own files (not subfolders) into (raw capture frames,
-    merged-output files)."""
+    merged-output files). A merge/pano output can be another RAW format
+    (a re-saved .dng) or a flattened .tif/.jpg -- either counts as a
+    merge marker if its name ends in a merge suffix, but only a RAW_EXTS
+    file with no merge suffix ever counts as a raw capture frame."""
     raws, merges = [], []
     for p in sorted(folder.iterdir()):
         if not p.is_file():
             continue
-        if p.suffix.lower() not in RAW_EXTS:
-            continue
-        if is_merge_output(p):
+        ext = p.suffix.lower()
+        if ext in RAW_EXTS:
+            if is_merge_output(p):
+                merges.append(p)
+            else:
+                raws.append(p)
+        elif ext in MERGE_MARKER_EXTS and is_merge_output(p):
             merges.append(p)
-        else:
-            raws.append(p)
     return raws, merges
 
 
@@ -404,15 +434,16 @@ def scan_folder(
         set_idx += 1
         bset = BracketSet(index=set_idx, frames=g, close_exposure=is_close_exposure, spread_ratio=spread_ratio)
 
-        # does a merged output exist whose frame number matches any frame
-        # in this set?
+        # does a merged output exist whose frame number exactly matches a
+        # frame in this set? (named after the first frame of a bracket,
+        # or occasionally the first/last frame of a whole multi-bracket
+        # HDR panorama run -- either way this set's own keeper is still
+        # picked independently; the merge is only noted for reference.)
         for m in merges:
-            num_match = re.search(r"\.(\d+)[\.-]", m.name)
-            if num_match:
-                num = num_match.group(1)
-                if any(num in fr.path.name for fr in g):
-                    bset.merged_file = m
-                    break
+            target_num = frame_number(m)
+            if target_num and any(frame_number(fr.path) == target_num for fr in g):
+                bset.merged_file = m
+                break
 
         keeper = choose_keeper(g, recoverable_clip_pct)
         for fr in g:

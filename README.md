@@ -105,6 +105,25 @@ way are flagged in the report as "close-exposure... verify these"
 rather than looking like an ordinary confident pick, and it's off by
 default.
 
+### Multi-stop HDR panoramas
+
+A panorama made of several HDR-bracketed stops (e.g. 6-11 triple
+brackets swept across a scene, each stop a real exposure bracket)
+isn't treated as one giant set. Each stop's own 3 (or however many)
+frames still get grouped and picked independently, same as any other
+bracket — which is also the safe outcome even if nothing below applies:
+one frame is kept from every stop either way.
+
+If a merged panorama output already exists in the folder (a `.dng`,
+`.tif`, or `.jpg`/`.jpeg` ending in `-HDR`, `-Pano`, or a chained suffix
+like `-HDR-Pano`), and its filename's frame number matches a frame in
+one of those per-stop sets — usually the very first frame of the whole
+sweep — that set's report entry notes the existing merge, same as an
+ordinary single-bracket HDR merge. Later stops in the sweep won't be
+individually linked back to that one merge file (there's no reliable
+way to know how many stops it covers), but that doesn't change what
+gets kept or moved.
+
 ### Frames from more than one camera
 
 If two cameras were used on the same shoot and their frames happen to
