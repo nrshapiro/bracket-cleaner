@@ -84,6 +84,27 @@ then **Run anyway**.
    goes into the holding folder; its sidecar files (`.xmp` and others,
    see `SIDECAR_EXTS` in `core.py`) travel with it.
 
+4. **Rescan safely.** Re-running Scan on a folder you've already
+   reviewed never throws your work away. A folder whose **"Don't
+   process this folder at all"** box was checked and saved is left
+   completely alone on rescan -- nothing in it is even looked at. Any
+   other folder keeps every already-reviewed frame's hand-picked action
+   exactly as you left it; only files that are new since the last scan
+   (e.g. you added a few more shots to that folder afterward) get a
+   fresh pick for you to review. This means you can run Scan again on a
+   whole tree at any time to pick up new photos without re-deciding
+   folders you've already finished with.
+
+5. **Clean up.** Once you're completely done with a folder tree
+   (reviewed, applied, and happy with the result), click **Clean Up
+   Review Files...** This removes `_bracket_report.html`,
+   `_bracket_decisions.json`, and `_bracket_thumbs/` from every folder
+   under it (plus the top-level index page, for a recursive run) --
+   it's worth doing before Lightroom Classic (or anything else that
+   walks the folder) indexes the thumbnail JPEGs as if they were real
+   photos. Your RAW files, sidecars, and holding folder are never
+   touched by this step.
+
 ### Picking the best exposure
 
 The picker optimizes for fewest blown highlights: it chooses the
@@ -171,13 +192,17 @@ bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse        # scan every sub
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --apply           # move per the decisions file(s)
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse --apply # apply across every subfolder
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --serve           # scan, then serve the report for live saves
+bracket-cleaner "L:\Photos\2024-06-16 Thacher" --cleanup         # remove report/decisions/thumbs when done
 ```
 
 Run `bracket-cleaner --help` for the full flag list, including `--gap`
 (bracket-set time grouping, default 6 sec), `--holding-folder`
-(default `_BracketCulls`), and `--serve` (see "Live, dialog-free saves"
+(default `_BracketCulls`), `--serve` (see "Live, dialog-free saves"
 above -- prints a `http://127.0.0.1:...` URL to open, and keeps running
-until you press Enter).
+until you press Enter), and `--cleanup` (removes this tool's own
+generated files once you're done -- asks for confirmation first unless
+you also pass `--yes`; never touches RAW files, sidecars, or the
+holding folder).
 
 ---
 

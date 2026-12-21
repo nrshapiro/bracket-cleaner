@@ -32,6 +32,19 @@ WORKFLOW
    (same base name, different extension -- .xmp and others, see
    SIDECAR_EXTS) travel with their RAW file automatically.
 
+4. Rescanning a folder (e.g. after adding more photos to it) is safe:
+   a folder marked "skip_folder" in its decisions file is left
+   completely untouched, and otherwise every already-reviewed frame
+   keeps its hand-picked action -- only new-since-last-scan frames get
+   a fresh default to review (see carry_forward_overrides).
+
+5. Cleanup: once you're done with a folder tree (reviewed and applied),
+   cleanup_folder/discover_cleanup_folders remove this tool's own
+   generated files (report, decisions file, thumbs directory) so
+   something that walks the folder -- Lightroom Classic included --
+   doesn't pick up the thumbnail JPEGs as real images. RAW files,
+   sidecars, and the holding folder are never touched by cleanup.
+
 Scanning a folder tree (recurse=True) treats every subfolder that
 contains RAW files as its own independent shoot: bracket sets are never
 grouped across folders, and each qualifying folder gets its own report,
@@ -180,6 +193,12 @@ class ScanResult:
     n_merges: int = 0
     html_path: Optional[Path] = None
     json_path: Optional[Path] = None
+    # True when this folder's _existing_ decisions file already had
+    # "skip_folder": true -- the scan bailed out immediately, before
+    # touching raws/thumbs/report/json at all, so every other field here
+    # is left at its default (n_raw included, even if the folder does
+    # have RAW files -- they were simply never looked at).
+    skipped: bool = False
 
     @property
     def n_hard(self) -> int:
@@ -390,6 +409,102 @@ def choose_keeper(frames, recoverable_clip_pct: float):
     return min(frames, key=lambda fr: fr.clip_hi_pct)
 
 
+def load_existing_decisions(folder: Path, progress_cb: ProgressCB = None) -> Optional[dict]:
+    """Read this folder's _bracket_decisions.json if one is already
+    sitting there (e.g. from a previous scan), else None. A corrupt file
+    is treated the same as no file -- logged, not raised -- so a rescan
+    never crashes over hand-editing gone wrong."""
+    path = folder / DECISIONS_JSON_NAME
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        if progress_cb:
+            progress_cb(
+                f"{folder}: couldn't read existing {DECISIONS_JSON_NAME} ({e}) "
+                "-- treating this as a fresh scan"
+            )
+        return None
+
+
+def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
+    """Re-apply any hand-picked per-frame "action" from a previous
+    _bracket_decisions.json onto this fresh scan result, matched by
+    filename, so re-scanning a folder (e.g. after adding more photos to
+    it) doesn't wipe out overrides you already made for files that were
+    already reviewed -- a file with no prior record (new since the last
+    scan) simply keeps its freshly computed default, ready for you to
+    review. Returns how many frames were overridden, for a readable scan
+    summary line.
+
+    Mutates result.bracket_sets in place. Only "sets" entries carry a
+    per-frame action today (excluded_bursts and singles have none to
+    preserve), so that's all this looks at."""
+    prev_actions = {}
+    for s in previous.get("sets", []):
+        for fr in s.get("frames", []):
+            prev_actions[fr["path"]] = fr.get("action")
+
+    n_overridden = 0
+    for bset in result.bracket_sets:
+        for fr in bset.frames:
+            prior = prev_actions.get(fr.path.name)
+            if prior in ("keep", "move") and prior != fr.action:
+                fr.action = prior
+                n_overridden += 1
+    return n_overridden
+
+
+def cleanup_folder(folder: Path) -> list:
+    """Remove this tool's own generated files from one folder -- the
+    report, the decisions file, and the thumbnail directory -- so
+    something that walks the folder (Lightroom Classic included) doesn't
+    pick up the thumbnail JPEGs as real images. Never touches RAW files,
+    sidecars, or the holding folder: those are real photos, not cleanup
+    output. Returns the paths actually removed."""
+    removed = []
+    html_path = folder / REPORT_HTML_NAME
+    json_path = folder / DECISIONS_JSON_NAME
+    thumbs_dir = folder / THUMBS_DIR_NAME
+    if html_path.exists():
+        html_path.unlink()
+        removed.append(html_path)
+    if json_path.exists():
+        json_path.unlink()
+        removed.append(json_path)
+    if thumbs_dir.is_dir():
+        shutil.rmtree(thumbs_dir)
+        removed.append(thumbs_dir)
+    return removed
+
+
+def discover_cleanup_folders(root: Path, recurse: bool) -> list:
+    """Folders under root that actually hold bracket-cleaner artifacts
+    (a report, a decisions file, or a thumbs dir) worth cleaning up."""
+    root = root.resolve()
+
+    def has_artifacts(folder: Path) -> bool:
+        return (
+            (folder / REPORT_HTML_NAME).exists()
+            or (folder / DECISIONS_JSON_NAME).exists()
+            or (folder / THUMBS_DIR_NAME).is_dir()
+        )
+
+    if not recurse:
+        return [root] if has_artifacts(root) else []
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.lower().startswith("_bracket") and not d.startswith(".")
+        ]
+        p = Path(dirpath)
+        if has_artifacts(p):
+            found.append(p)
+    return sorted(found)
+
+
 def scan_folder(
     folder: Path,
     gap_seconds: float = DEFAULT_GAP_SECONDS,
@@ -402,6 +517,14 @@ def scan_folder(
     into that folder. Returns the ScanResult even if nothing was found
     (n_raw == 0) -- callers decide whether that's worth reporting.
 
+    If this folder already has a _bracket_decisions.json from a previous
+    scan: a "skip_folder": true in it short-circuits everything (nothing
+    is read, scored, or rewritten -- see ScanResult.skipped); otherwise,
+    any frame that was already reviewed last time keeps its hand-picked
+    "action" across this rescan (see carry_forward_overrides), so adding
+    more photos to an already-reviewed folder and scanning again only
+    asks you to review what's new.
+
     tiebreak_close_groups: when a time-clustered group's brightness
     spread falls under MIN_BRACKET_SPREAD_RATIO (so it isn't a confident
     AEB bracket -- more likely a panorama sweep or same-exposure burst),
@@ -412,6 +535,12 @@ def scan_folder(
     real risk of wrongly culling frames from an actual panorama, since
     this tool has no way to tell the two apart by exposure alone."""
     folder = folder.resolve()
+    existing = load_existing_decisions(folder, progress_cb)
+    if existing and existing.get("skip_folder"):
+        if progress_cb:
+            progress_cb(f"{folder}: skipped (marked \"don't process this folder\") -- left untouched")
+        return ScanResult(folder=folder, skipped=True)
+
     raws, merges = find_raw_files(folder)
     result = ScanResult(folder=folder, n_raw=len(raws), n_merges=len(merges))
     if not raws:
@@ -485,14 +614,18 @@ def scan_folder(
     result.bracket_sets = bracket_sets
     result.singles = singles
     result.excluded_bursts = excluded_bursts
+
+    n_overridden = carry_forward_overrides(result, existing) if existing else 0
+
     result.html_path = folder / REPORT_HTML_NAME
     result.json_path = folder / DECISIONS_JSON_NAME
     build_report(result)
     if progress_cb:
         excluded_note = f", {len(excluded_bursts)} pano/burst group(s) left alone" if excluded_bursts else ""
+        override_note = f", kept {n_overridden} previous override(s)" if n_overridden else ""
         progress_cb(
             f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} single file(s) left alone"
-            f"{excluded_note}"
+            f"{excluded_note}{override_note}"
         )
     return result
 
@@ -695,7 +828,11 @@ def build_report(result: ScanResult) -> None:
         "Or just check/uncheck boxes in _bracket_report.html and use its "
         "\"Save my overrides\" button instead of hand-editing this file. "
         "skip_folder: true means ignore every frame's action here and move "
-        "nothing in this folder at all."
+        "nothing in this folder at all -- and a rescan of a skipped folder "
+        "is a no-op, nothing here is touched. Otherwise, rescanning a "
+        "folder (e.g. after adding more photos to it) keeps every "
+        "already-reviewed frame's action exactly as you left it; only "
+        "frames new since the last scan get a fresh default action."
     ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes,
         "skip_folder": False}
 

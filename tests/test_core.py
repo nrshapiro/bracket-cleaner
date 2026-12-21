@@ -595,3 +595,151 @@ def test_build_report_includes_checkboxes_and_round_trippable_decisions(tmp_path
     marker_end = html.index("</script>", marker_start)
     embedded = json.loads(html[marker_start:marker_end])
     assert embedded == decisions_on_disk
+
+
+def test_scan_folder_short_circuits_on_skip_folder(tmp_path):
+    """A folder already marked "don't process this folder" must be left
+    completely alone on rescan -- no raw files read, no thumbs written,
+    the existing report/decisions file bytes untouched."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    touch(folder / "f0.raf")  # present, but should never actually get read
+
+    decisions_path = folder / core.DECISIONS_JSON_NAME
+    decisions_bytes = json.dumps({"skip_folder": True, "sets": []}).encode("utf-8")
+    decisions_path.write_bytes(decisions_bytes)
+
+    report_path = folder / core.REPORT_HTML_NAME
+    report_bytes = b"<html>placeholder, never regenerated</html>"
+    report_path.write_bytes(report_bytes)
+
+    thumbs_dir = folder / core.THUMBS_DIR_NAME
+    thumbs_dir.mkdir()
+    (thumbs_dir / "f0.jpg").write_bytes(b"placeholder thumb")
+
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert result.skipped is True
+    assert result.n_raw == 0
+    assert result.bracket_sets == []
+    assert decisions_path.read_bytes() == decisions_bytes
+    assert report_path.read_bytes() == report_bytes
+    assert (thumbs_dir / "f0.jpg").exists()
+
+
+def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_path, monkeypatch):
+    """Re-running scan_folder on a folder that already has a decisions
+    file must: (1) keep every already-reviewed frame's hand-picked
+    action exactly as last edited, even though the automatic pick would
+    differ, and (2) still freshly score and group any file that's new
+    since that last scan, with no prior record to carry forward."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+
+    # First bracket set: f0/f1, 1s apart. Default keeper (brightest,
+    # within clip budget) is f1.
+    for n in ("f0.raf", "f1.raf"):
+        touch(folder / n)
+    frames_by_name = {
+        "f0.raf": make_frame(folder / "f0.raf", mtime=0.0, brightness=10),
+        "f1.raf": make_frame(folder / "f1.raf", mtime=1.0, brightness=50),
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    first = core.scan_folder(folder, gap_seconds=6.0)
+    assert len(first.bracket_sets) == 1
+    first_frames = {fr.path.name: fr.action for fr in first.bracket_sets[0].frames}
+    assert first_frames == {"f0.raf": "move", "f1.raf": "keep"}
+
+    # Hand-edit the decisions file (as the report's checkboxes, or a
+    # text editor, would): flip the pick the other way.
+    decisions = json.loads(first.json_path.read_text(encoding="utf-8"))
+    for fr in decisions["sets"][0]["frames"]:
+        fr["action"] = "keep" if fr["path"] == "f0.raf" else "move"
+    first.json_path.write_text(json.dumps(decisions), encoding="utf-8")
+
+    # Now add a second, independent bracket set -- new files that were
+    # never part of the last scan -- well outside the gap window.
+    for n in ("f2.raf", "f3.raf"):
+        touch(folder / n)
+    frames_by_name["f2.raf"] = make_frame(folder / "f2.raf", mtime=20.0, brightness=10)
+    frames_by_name["f3.raf"] = make_frame(folder / "f3.raf", mtime=21.0, brightness=50)
+
+    second = core.scan_folder(folder, gap_seconds=6.0)
+    assert len(second.bracket_sets) == 2
+
+    by_name = {
+        fr.path.name: fr.action for bset in second.bracket_sets for fr in bset.frames
+    }
+    # Hand-picked override from the first scan survives...
+    assert by_name["f0.raf"] == "keep"
+    assert by_name["f1.raf"] == "move"
+    # ...while the brand-new set gets its ordinary, freshly computed pick.
+    assert by_name["f2.raf"] == "move"
+    assert by_name["f3.raf"] == "keep"
+
+
+def test_carry_forward_overrides_ignores_files_with_no_prior_record():
+    previous = {"sets": [{"frames": [{"path": "a.raf", "action": "keep"}]}]}
+    fr_a = make_frame(Path("a.raf"), 0, brightness=10)
+    fr_a.action = "move"  # freshly computed default differs from the prior record
+    fr_b = make_frame(Path("b.raf"), 1, brightness=20)
+    fr_b.action = "move"  # no prior record at all -- must be left alone
+    bset = core.BracketSet(index=1, frames=[fr_a, fr_b])
+    result = core.ScanResult(folder=Path("."), bracket_sets=[bset])
+
+    n = core.carry_forward_overrides(result, previous)
+
+    assert n == 1
+    assert fr_a.action == "keep"
+    assert fr_b.action == "move"
+
+
+def test_cleanup_folder_removes_artifacts_but_not_raws_or_holding(tmp_path):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    touch(folder / "f0.raf")
+    (folder / core.REPORT_HTML_NAME).write_text("x", encoding="utf-8")
+    (folder / core.DECISIONS_JSON_NAME).write_text("{}", encoding="utf-8")
+    thumbs_dir = folder / core.THUMBS_DIR_NAME
+    thumbs_dir.mkdir()
+    (thumbs_dir / "f0.jpg").write_bytes(b"x")
+    holding = folder / core.DEFAULT_HOLDING_FOLDER
+    holding.mkdir()
+    (holding / "culled.raf").write_bytes(b"x")
+
+    removed = core.cleanup_folder(folder)
+
+    assert set(p.name for p in removed) == {
+        core.REPORT_HTML_NAME, core.DECISIONS_JSON_NAME, core.THUMBS_DIR_NAME,
+    }
+    assert not (folder / core.REPORT_HTML_NAME).exists()
+    assert not (folder / core.DECISIONS_JSON_NAME).exists()
+    assert not thumbs_dir.exists()
+    assert (folder / "f0.raf").exists()
+    assert (holding / "culled.raf").exists()
+
+
+def test_cleanup_folder_is_a_no_op_when_nothing_to_remove(tmp_path):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    touch(folder / "f0.raf")
+    assert core.cleanup_folder(folder) == []
+
+
+def test_discover_cleanup_folders_recursive(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    a = root / "a"
+    a.mkdir()
+    (a / core.DECISIONS_JSON_NAME).write_text("{}", encoding="utf-8")
+    b = root / "b"
+    b.mkdir()
+    touch(b / "f0.raf")  # RAW file present, but no bracket-cleaner artifacts yet
+
+    found = core.discover_cleanup_folders(root, recurse=True)
+
+    assert found == [a]

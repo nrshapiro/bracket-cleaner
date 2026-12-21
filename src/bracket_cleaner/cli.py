@@ -4,6 +4,7 @@ cli.py -- command-line entry point for Bracket Cleaner.
     bracket-cleaner "L:\\Photos\\2024-06-16 Thacher"                 # scan, write report
     bracket-cleaner "L:\\Photos\\2024-06-16 Thacher" --recurse        # scan every subfolder too
     bracket-cleaner "L:\\Photos\\2024-06-16 Thacher" --apply          # move per the decisions file
+    bracket-cleaner "L:\\Photos\\2024-06-16 Thacher" --cleanup        # remove report/decisions/thumbs
 """
 
 from __future__ import annotations
@@ -58,6 +59,18 @@ def main(argv=None) -> int:
              "Keeps running (Ctrl+C or Enter to stop) until you're done reviewing.",
     )
     ap.add_argument(
+        "--cleanup", action="store_true",
+        help="Remove this tool's own generated files (the report, decisions file, and "
+             "thumbnail folder) from the folder(s) instead of scanning or applying -- run "
+             "this once you're completely done reviewing/applying a folder tree, so "
+             "Lightroom Classic doesn't pick up the thumbnail JPEGs as real images. Never "
+             "touches your RAW files, sidecars, or the holding folder.",
+    )
+    ap.add_argument(
+        "--yes", action="store_true",
+        help="Don't ask for confirmation before --cleanup removes anything",
+    )
+    ap.add_argument(
         "--tiebreak-close-groups", action="store_true",
         help="Also pick a keeper for time-clustered groups whose exposure barely varies, instead of "
              "leaving them alone. Those groups are often a panorama sweep or same-exposure burst, not "
@@ -71,6 +84,44 @@ def main(argv=None) -> int:
     if not folder.is_dir():
         print(f"Not a folder: {folder}", file=sys.stderr)
         return 1
+
+    if args.cleanup:
+        cleanup_folders = core.discover_cleanup_folders(folder, args.recurse)
+        index_path = folder / core.INDEX_HTML_NAME
+        has_index = args.recurse and index_path.exists()
+        if not cleanup_folders and not has_index:
+            print("Nothing to clean up -- no report, decisions file, or thumbs folder found.")
+            return 0
+
+        print(f"This will remove the report, decisions file, and thumbs folder from "
+              f"{len(cleanup_folders)} folder(s)"
+              + (", plus the top-level index page" if has_index else "") + ":")
+        for f in cleanup_folders:
+            print(f"  {f}")
+        if has_index:
+            print(f"  {index_path} (index)")
+        print("Your RAW files, sidecars, and holding folder(s) are never touched.")
+
+        if not args.yes:
+            print("Press Enter to proceed, or Ctrl+C to cancel...")
+            try:
+                input()
+            except (KeyboardInterrupt, EOFError):
+                print("\nCancelled -- nothing removed.")
+                return 1
+
+        total_removed = 0
+        for f in cleanup_folders:
+            for p in core.cleanup_folder(f):
+                total_removed += 1
+                print(f"Removed: {p}")
+        if has_index:
+            index_path.unlink()
+            total_removed += 1
+            print(f"Removed: {index_path}")
+
+        print(f"\nCleaned up {len(cleanup_folders)} folder(s), {total_removed} item(s) removed.")
+        return 0
 
     if args.apply:
         decision_folders = core.discover_decision_folders(folder, args.recurse)
@@ -105,21 +156,29 @@ def main(argv=None) -> int:
 
     shoot_folders = core.discover_shoot_folders(folder, args.recurse)
     scan_results = []
+    skipped_scan_count = 0
     for f in shoot_folders:
         r = core.scan_folder(
             f, args.gap, args.recoverable_clip, progress_cb=print,
             tiebreak_close_groups=args.tiebreak_close_groups,
         )
-        if r.n_raw:
+        if r.skipped:
+            skipped_scan_count += 1
+        elif r.n_raw:
             scan_results.append(r)
 
     if not scan_results:
-        print("No RAW capture files found.")
+        if skipped_scan_count:
+            print(f"\n{skipped_scan_count} folder(s) skipped (marked \"don't process this folder\").")
+        else:
+            print("No RAW capture files found.")
         return 0
 
     index_path = core.write_index(folder, scan_results)
 
     print(f"\nScanned {len(scan_results)} folder(s) with RAW files.")
+    if skipped_scan_count:
+        print(f"{skipped_scan_count} folder(s) skipped (marked \"don't process this folder\").")
     print(f"{sum(len(r.bracket_sets) for r in scan_results)} bracket set(s), "
           f"{sum(len(r.singles) for r in scan_results)} single file(s) left alone.")
     n_hard = sum(r.n_hard for r in scan_results)

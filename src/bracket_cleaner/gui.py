@@ -39,7 +39,7 @@ def _app_icon() -> QIcon:
 
 class ScanWorker(QObject):
     progress = pyqtSignal(str)
-    finished = pyqtSignal(list, object)   # list[core.ScanResult], index_path or None
+    finished = pyqtSignal(list, object, int)   # list[core.ScanResult], index_path or None, skipped_count
     failed = pyqtSignal(str)
 
     def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float,
@@ -56,18 +56,55 @@ class ScanWorker(QObject):
             shoot_folders = core.discover_shoot_folders(self.folder, self.recurse)
             if not shoot_folders:
                 self.progress.emit("No RAW capture files found.")
-                self.finished.emit([], None)
+                self.finished.emit([], None, 0)
                 return
             results = []
+            skipped_count = 0
             for f in shoot_folders:
                 r = core.scan_folder(
                     f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
                     tiebreak_close_groups=self.tiebreak_close_groups,
                 )
-                if r.n_raw:
+                if r.skipped:
+                    skipped_count += 1
+                elif r.n_raw:
                     results.append(r)
             index_path = core.write_index(self.folder, results) if results else None
-            self.finished.emit(results, index_path)
+            self.finished.emit(results, index_path, skipped_count)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class CleanupWorker(QObject):
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(int, int)   # folders cleaned, items removed
+    failed = pyqtSignal(str)
+
+    def __init__(self, folder: Path, recurse: bool):
+        super().__init__()
+        self.folder = folder
+        self.recurse = recurse
+
+    def run(self):
+        try:
+            cleanup_folders = core.discover_cleanup_folders(self.folder, self.recurse)
+            index_path = self.folder / core.INDEX_HTML_NAME
+            has_index = self.recurse and index_path.exists()
+            if not cleanup_folders and not has_index:
+                self.progress.emit("Nothing to clean up -- no report, decisions file, or thumbs folder found.")
+                self.finished.emit(0, 0)
+                return
+
+            total_removed = 0
+            for f in cleanup_folders:
+                for p in core.cleanup_folder(f):
+                    total_removed += 1
+                    self.progress.emit(f"Removed: {p}")
+            if has_index:
+                index_path.unlink()
+                total_removed += 1
+                self.progress.emit(f"Removed: {index_path}")
+            self.finished.emit(len(cleanup_folders), total_removed)
         except Exception:
             self.failed.emit(traceback.format_exc())
 
@@ -189,11 +226,21 @@ class MainWindow(QMainWindow):
         self.open_log_btn.clicked.connect(self.open_log_in_editor)
         self._last_log_path: Path | None = None
 
+        self.cleanup_btn = QPushButton("Clean Up Review Files...")
+        self.cleanup_btn.setToolTip(
+            "Removes this tool's own generated files (report, decisions file, thumbs folder) "
+            "from the folder(s) once you're completely done -- so Lightroom Classic doesn't "
+            "pick up the thumbnail JPEGs as real images. Never touches RAW files, sidecars, "
+            "or the holding folder."
+        )
+        self.cleanup_btn.clicked.connect(self.start_cleanup)
+
         run_row = QHBoxLayout()
         run_row.addWidget(self.scan_btn)
         run_row.addWidget(self.open_report_btn)
         run_row.addWidget(self.apply_btn)
         run_row.addWidget(self.open_log_btn)
+        run_row.addWidget(self.cleanup_btn)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)  # indeterminate while running
@@ -263,10 +310,12 @@ class MainWindow(QMainWindow):
         self.scan_btn.setEnabled(False)
         self.apply_btn.setEnabled(False)
         self.open_report_btn.setEnabled(False)
+        self.cleanup_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
 
     def _end_busy(self):
         self.scan_btn.setEnabled(True)
+        self.cleanup_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
 
     def start_scan(self):
@@ -289,7 +338,7 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self.thread.quit)
         self.thread.start()
 
-    def on_scan_finished(self, results: list, index_path):
+    def on_scan_finished(self, results: list, index_path, skipped_count: int = 0):
         self._end_busy()
         self._index_path = index_path
         self._single_report_path = results[0].html_path if len(results) == 1 else None
@@ -297,7 +346,10 @@ class MainWindow(QMainWindow):
         self.apply_btn.setEnabled(bool(results))
 
         if not results:
-            self.log.append("No RAW capture files found.")
+            if skipped_count:
+                self.log.append(f"{skipped_count} folder(s) skipped (marked \"don't process this folder\").")
+            else:
+                self.log.append("No RAW capture files found.")
             return
 
         n_sets = sum(len(r.bracket_sets) for r in results)
@@ -307,6 +359,8 @@ class MainWindow(QMainWindow):
         n_close = sum(r.n_close_exposure for r in results)
         self.log.append("")
         self.log.append(f"Scanned {len(results)} folder(s) with RAW files.")
+        if skipped_count:
+            self.log.append(f"{skipped_count} folder(s) skipped (marked \"don't process this folder\").")
         self.log.append(f"{n_sets} bracket set(s), {n_singles} single file(s) left alone.")
         if n_hard:
             self.log.append(f"{n_hard} set(s) flagged for manual HDR merge -- see the report.")
@@ -419,6 +473,58 @@ class MainWindow(QMainWindow):
             + (f"\n\n{total_skipped} folder(s) skipped (marked \"don't process\")." if total_skipped else "")
             + (f"\n\n{total_errors} error(s) -- see the log." if total_errors else "")
             + (f"\n\nLog: {log_path}" if log_path else "")
+        )
+
+    def start_cleanup(self):
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        if not folder.is_dir():
+            QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
+            return
+
+        cleanup_folders = core.discover_cleanup_folders(folder, recurse)
+        index_path = folder / core.INDEX_HTML_NAME
+        has_index = recurse and index_path.exists()
+        if not cleanup_folders and not has_index:
+            QMessageBox.information(
+                self, "Clean Up Review Files",
+                "Nothing to clean up -- no report, decisions file, or thumbs folder found.",
+            )
+            return
+
+        reply = QMessageBox.question(
+            self, "Clean Up Review Files",
+            f"This removes the report, decisions file, and thumbs folder from "
+            f"{len(cleanup_folders)} folder(s)"
+            + (", plus the top-level index page," if has_index else "")
+            + " under:\n\n" + str(folder) +
+            "\n\nYour RAW files, sidecars, and holding folder(s) are never touched. Continue?",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
+        self._start_busy()
+
+        self.thread = QThread()
+        self.worker = CleanupWorker(folder, recurse)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished.connect(self.on_cleanup_finished)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.failed.connect(self.thread.quit)
+        self.thread.start()
+
+    def on_cleanup_finished(self, n_folders: int, n_removed: int):
+        self._end_busy()
+        self.log.append("")
+        if not n_removed:
+            self.log.append("Nothing to clean up.")
+            return
+        self.log.append(f"Cleaned up {n_folders} folder(s), {n_removed} item(s) removed.")
+        QMessageBox.information(
+            self, "Done", f"Cleaned up {n_folders} folder(s), {n_removed} item(s) removed."
         )
 
     def on_progress(self, message: str):
