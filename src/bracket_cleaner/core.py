@@ -61,13 +61,15 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
-import exifread
 import numpy as np
 import rawpy
 from PIL import Image
@@ -355,30 +357,85 @@ def discover_shoot_folders(root: Path, recurse: bool, holding_name: str = DEFAUL
     return sorted(folders)
 
 
-def read_focal_length_mm(path: Path) -> Optional[float]:
-    """Cheap EXIF-only focal length read -- deliberately NOT rawpy's
-    raw.other.focal_length, which triggers LibRaw's full raw-sensor
+def _find_exiftool() -> Optional[str]:
+    """Locate an exiftool executable: bundled next to a frozen (PyInstaller
+    --onefile) build first, falling back to one already on PATH (useful in
+    dev environments and the test/CI job, where exiftool may be installed
+    system-wide). Returns None if neither is found -- callers must treat
+    that as "focal length unavailable", never raise."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "exiftool_bin" / "exiftool.exe"
+            if bundled.exists():
+                return str(bundled)
+    return shutil.which("exiftool")
+
+
+def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
+    """Read EXIF FocalLength (standard tag 0x920A, ExifIFD) for many files
+    in a single exiftool call, keyed by filename. Deliberately NOT
+    rawpy's raw.other.focal_length, which triggers LibRaw's full raw-sensor
     unpack (self.p.unpack()) just to expose that one field, a genuinely
     expensive extra step beyond the embedded-thumbnail read score_frame
     already does (confirmed by reading rawpy's own _rawpy.pyx source).
-    exifread reads EXIF straight from the file header instead, without
-    touching raw sensor data. Not yet verified against Neil's actual Fuji
-    RAF / Nikon NEF / Olympus ORF files -- returns None (never raises) on
-    any read failure or missing tag, so an unsupported/unreadable file
-    just means this grouping signal is skipped for it, never a wrong
-    split or a wrongly merged group."""
+
+    Was previously read with the `exifread` library, which turned out
+    unable to parse Fuji .RAF files at all -- confirmed directly against
+    one of Neil's real RAF files: exifread returns zero tags ("File format
+    not recognized") rather than raising, so every focal length silently
+    came back None and the grouping split never fired. exiftool has
+    genuinely comprehensive raw-format support and is used here instead.
+
+    Batched into one subprocess call per scan (via an -@ argfile, so very
+    long file lists don't hit a command-line length limit) rather than one
+    call per file, both because repeated process-spawn overhead would
+    undercut the scoring parallelization and because a single exiftool
+    process is not meant to be shared across the scoring thread pool.
+    Returns {} (so every .get() comes back None) if exiftool isn't found
+    or the call fails for any reason -- this must never raise, since
+    focal-length grouping is a best-effort signal, not a requirement."""
+    result: dict[str, Optional[float]] = {}
+    if not paths:
+        return result
+    exe = _find_exiftool()
+    if not exe:
+        return result
+    argfile_path = None
     try:
-        with open(path, "rb") as fh:
-            tags = exifread.process_file(fh, details=False, stop_tag="EXIF FocalLength")
-        tag = tags.get("EXIF FocalLength")
-        if tag is None or not tag.values:
-            return None
-        val = tag.values[0]
-        if hasattr(val, "num") and hasattr(val, "den") and val.den:
-            return float(val.num) / float(val.den)
-        return float(val)
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", delete=False, encoding="utf-8"
+        ) as argfile:
+            for p in paths:
+                argfile.write(str(p) + "\n")
+            argfile_path = argfile.name
+        proc = subprocess.run(
+            [exe, "-j", "-n", "-FocalLength", "-@", argfile_path],
+            capture_output=True, text=True, timeout=120,
+        )
+        entries = json.loads(proc.stdout) if proc.stdout.strip() else []
+        for entry in entries:
+            src = entry.get("SourceFile")
+            if not src:
+                continue
+            fl = entry.get("FocalLength")
+            result[Path(src).name] = float(fl) if isinstance(fl, (int, float)) else None
     except Exception:
-        return None
+        return {}
+    finally:
+        if argfile_path:
+            try:
+                os.unlink(argfile_path)
+            except OSError:
+                pass
+    return result
+
+
+def read_focal_length_mm(path: Path) -> Optional[float]:
+    """Single-file convenience wrapper around read_focal_lengths_batch, for
+    tests and one-off lookups. Spawns one exiftool process per call -- when
+    scoring many files, call read_focal_lengths_batch directly instead."""
+    return read_focal_lengths_batch([path]).get(path.name)
 
 
 def content_hash_of(gray: np.ndarray) -> int:
@@ -401,10 +458,18 @@ def hamming_distance(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-def score_frame(path: Path):
+def score_frame(path: Path, focal_length_mm: Optional[float] = None):
     """Read a RAW file's embedded preview and score it. Returns a bare
     Frame on read failure (with .reason set), or (Frame, small_PIL_image)
-    on success for thumbnail generation."""
+    on success for thumbnail generation.
+
+    focal_length_mm is looked up by the caller (see scan_folder), via a
+    single batched read_focal_lengths_batch() call for every file being
+    scored this run, rather than read here per-file -- exiftool is a
+    subprocess call, and one per file would undercut the scoring thread
+    pool's parallelization. Pass None (the default) when no batch lookup
+    was done, e.g. in tests or one-off calls; that's a normal, supported
+    "focal length unknown" state, same as an unreadable EXIF tag."""
     st = path.stat()
     f = Frame(path=path, mtime=st.st_mtime, size_bytes=st.st_size)
     try:
@@ -422,7 +487,7 @@ def score_frame(path: Path):
     if rotate is not None:
         img = img.transpose(rotate)
     f.orientation = "portrait" if flip in (5, 6) else "landscape"
-    f.focal_length_mm = read_focal_length_mm(path)
+    f.focal_length_mm = focal_length_mm
 
     arr = np.array(img)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -691,10 +756,8 @@ def scan_folder(
     thumbs_dir.mkdir(exist_ok=True)
     frame_cache = (existing or {}).get("frame_cache", {})
 
-    def _score_one(p: Path):
-        thumb_name = f"{p.stem}.jpg"
-        thumb_path = thumbs_dir / thumb_name
-        st = p.stat()
+    def _cache_hit(p: Path, st) -> Optional[dict]:
+        thumb_path = thumbs_dir / f"{p.stem}.jpg"
         cached = frame_cache.get(p.name)
         if (
             cached
@@ -702,6 +765,24 @@ def scan_folder(
             and cached.get("size_bytes") == st.st_size
             and thumb_path.exists()
         ):
+            return cached
+        return None
+
+    # One stat() per file up front, reused for both the cache check and the
+    # scoring pass below, so files whose cache is still valid are never
+    # touched again. Only genuine cache misses get a (batched) exiftool
+    # focal-length lookup -- an unchanged file costs nothing extra here.
+    stats = {p: p.stat() for p in raws}
+    cache_hits = {p: _cache_hit(p, stats[p]) for p in raws}
+    cache_miss_paths = [p for p in raws if cache_hits[p] is None]
+    focal_map = read_focal_lengths_batch(cache_miss_paths)
+
+    def _score_one(p: Path):
+        thumb_name = f"{p.stem}.jpg"
+        thumb_path = thumbs_dir / thumb_name
+        cached = cache_hits[p]
+        if cached:
+            st = stats[p]
             fr = Frame(
                 path=p, mtime=st.st_mtime, size_bytes=st.st_size,
                 sharpness=cached.get("sharpness", 0.0),
@@ -714,7 +795,7 @@ def scan_folder(
             )
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
             return fr
-        scored_result = score_frame(p)
+        scored_result = score_frame(p, focal_length_mm=focal_map.get(p.name))
         if isinstance(scored_result, tuple):
             fr, small_img = scored_result
             small_img.save(thumb_path, quality=85)

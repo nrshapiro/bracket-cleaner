@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bracket-cleaner"
-version = "1.1.0"
+version = "1.2.0"
 description = "Detect exposure-bracket photo sets, pick the best-exposed frame, move the rest to a holding folder for review."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -17,8 +17,14 @@ dependencies = [
     "opencv-python-headless",
     "numpy",
     "pillow",
-    "exifread",
 ]
+# Focal-length reading shells out to the exiftool executable (not a pip
+# package) -- see core.py's _find_exiftool/read_focal_lengths_batch. The
+# Windows CLI/GUI builds bundle it (see .github/workflows/build.yml); for
+# local dev or the "test" CI job, install it separately (e.g. `apt install
+# libimage-exiftool-perl` on Linux, `brew install exiftool` on macOS, or
+# download it from exiftool.org on Windows) so those tests exercise the
+# real path instead of the "exiftool not found" fallback.
 
 [project.optional-dependencies]
 gui = ["PyQt6>=6.4"]

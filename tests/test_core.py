@@ -321,7 +321,7 @@ def test_scan_folder_excludes_panorama_burst_from_bracket_sets(tmp_path, monkeyp
         for n, t, b in zip(names, mtimes, brightnesses)
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -351,7 +351,7 @@ def test_scan_folder_still_treats_real_bracket_as_a_set(tmp_path, monkeypatch):
         for i, (n, b, c) in enumerate(zip(names, brightnesses, [0.0, 0.0, 0.5, 2.0, 15.0]))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -411,7 +411,7 @@ def test_scan_folder_never_merges_frames_from_different_cameras(tmp_path, monkey
         for n, t, b in zip(names, mtimes, brightnesses)
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -450,7 +450,7 @@ def test_scan_folder_never_merges_portrait_frame_into_landscape_set(tmp_path, mo
         for n, t, b, o in zip(names, mtimes, brightnesses, orientations)
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -478,7 +478,7 @@ def test_tiebreak_close_groups_off_by_default_leaves_burst_untouched(tmp_path, m
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -501,7 +501,7 @@ def test_tiebreak_close_groups_on_picks_a_keeper(tmp_path, monkeypatch):
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -566,7 +566,7 @@ def test_scan_folder_notes_hdr_pano_merge_for_fused_naming(tmp_path, monkeypatch
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -600,7 +600,7 @@ def test_scan_result_move_bytes_sums_only_moved_frames(tmp_path, monkeypatch):
         for i, (n, b, sz) in enumerate(zip(names, brightnesses, sizes))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -631,7 +631,7 @@ def test_build_report_includes_checkboxes_and_round_trippable_decisions(tmp_path
         for i, (n, b, sz) in enumerate(zip(names, brightnesses, sizes))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -704,7 +704,7 @@ def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_pa
         "f1.raf": make_frame(folder / "f1.raf", mtime=1.0, brightness=50),
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -865,6 +865,96 @@ def test_read_focal_length_mm_returns_none_on_unreadable_file(tmp_path):
     assert core.read_focal_length_mm(p) is None
 
 
+def test_find_exiftool_prefers_bundled_path_when_frozen(tmp_path, monkeypatch):
+    bundled_dir = tmp_path / "exiftool_bin"
+    bundled_dir.mkdir()
+    bundled_exe = bundled_dir / "exiftool.exe"
+    bundled_exe.write_bytes(b"not a real binary, just needs to exist")
+    monkeypatch.setattr(core.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(core.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(core.shutil, "which", lambda name: "/usr/bin/should-not-be-used")
+    assert core._find_exiftool() == str(bundled_exe)
+
+
+def test_find_exiftool_falls_back_to_path_when_not_frozen(monkeypatch):
+    monkeypatch.setattr(core.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(core.shutil, "which", lambda name: "/usr/bin/exiftool" if name == "exiftool" else None)
+    assert core._find_exiftool() == "/usr/bin/exiftool"
+
+
+def test_find_exiftool_returns_none_when_nowhere_found(monkeypatch):
+    monkeypatch.setattr(core.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(core.shutil, "which", lambda name: None)
+    assert core._find_exiftool() is None
+
+
+def test_read_focal_lengths_batch_empty_when_exiftool_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_find_exiftool", lambda: None)
+    p = tmp_path / "f.raf"
+    p.write_bytes(b"irrelevant")
+    assert core.read_focal_lengths_batch([p]) == {}
+
+
+def test_read_focal_lengths_batch_empty_list_short_circuits_without_calling_exiftool(monkeypatch):
+    # No exiftool lookup or subprocess call at all when there's nothing to read.
+    monkeypatch.setattr(core, "_find_exiftool", lambda: (_ for _ in ()).throw(AssertionError("should not be called")))
+    assert core.read_focal_lengths_batch([]) == {}
+
+
+def test_read_focal_lengths_batch_survives_malformed_exiftool_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_find_exiftool", lambda: "exiftool")
+
+    class FakeProc:
+        stdout = "not valid json{{{"
+
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: FakeProc())
+    p = tmp_path / "f.raf"
+    p.write_bytes(b"irrelevant")
+    assert core.read_focal_lengths_batch([p]) == {}
+
+
+def test_read_focal_lengths_batch_parses_fake_exiftool_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_find_exiftool", lambda: "exiftool")
+    p1 = tmp_path / "a.raf"
+    p2 = tmp_path / "b.raf"
+    for p in (p1, p2):
+        p.write_bytes(b"irrelevant")
+
+    class FakeProc:
+        stdout = json.dumps([
+            {"SourceFile": str(p1), "FocalLength": 50},
+            {"SourceFile": str(p2)},  # no FocalLength tag at all for this one
+        ])
+
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: FakeProc())
+    result = core.read_focal_lengths_batch([p1, p2])
+    assert result == {"a.raf": 50.0, "b.raf": None}
+
+
+def test_read_focal_lengths_batch_against_real_exiftool_binary(tmp_path):
+    """Integration test against the real exiftool binary (skipped if it
+    isn't installed) -- confirms the actual subprocess/argfile/-j/-n
+    plumbing works against real exiftool output, not just mocks. Built
+    from a plain JPEG with a hand-crafted EXIF FocalLength tag rather
+    than a real RAW file, since no camera RAW file is available in this
+    test environment; see the real-RAF verification that led to this
+    fix for confirmation against Neil's actual Fuji files."""
+    import shutil as _shutil
+    if _shutil.which("exiftool") is None:
+        import pytest
+        pytest.skip("exiftool not installed in this environment")
+
+    from PIL import Image
+    img_path = tmp_path / "test.jpg"
+    img = Image.new("RGB", (8, 8))
+    exif = img.getexif()
+    exif[37386] = 85.0  # 0x920A FocalLength
+    img.save(img_path, exif=exif.tobytes())
+
+    result = core.read_focal_lengths_batch([img_path])
+    assert result.get("test.jpg") == 85.0
+
+
 def test_content_hash_of_identical_arrays_has_zero_hamming_distance():
     arr = np.linspace(0, 255, 64).reshape(8, 8).astype(np.uint8)
     h1 = core.content_hash_of(arr)
@@ -906,7 +996,7 @@ def test_scan_folder_flags_group_with_mixed_content_when_enabled(tmp_path, monke
         "b.raf": make_frame(folder / "b.raf", mtime=1, brightness=30, content_hash=0xFFFFFFFFFFFFFFFF),
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
@@ -928,7 +1018,7 @@ def test_scan_folder_reuses_cached_scores_for_unchanged_files_on_rescan(tmp_path
 
     call_count = {"n": 0}
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         call_count["n"] += 1
         st = path.stat()
         fr = make_frame(path, mtime=st.st_mtime, brightness=20, size_bytes=st.st_size)
@@ -955,7 +1045,7 @@ def test_scan_folder_rescans_file_whose_mtime_changed(tmp_path, monkeypatch):
 
     call_count = {"n": 0}
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         call_count["n"] += 1
         st = path.stat()
         from PIL import Image
@@ -986,7 +1076,7 @@ def test_build_report_includes_group_toggle_buttons(tmp_path, monkeypatch):
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
-    def fake_score_frame(path):
+    def fake_score_frame(path, focal_length_mm=None):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)

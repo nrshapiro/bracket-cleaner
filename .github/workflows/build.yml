@@ -47,6 +47,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install exiftool
+        # Focal-length reading shells out to the real exiftool binary (see
+        # core.py's read_focal_lengths_batch) -- installed here so the test
+        # suite's integration test against it actually runs, instead of
+        # silently skipping because exiftool isn't on PATH.
+        run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -72,6 +78,24 @@ jobs:
           pip install .
           pip install pyinstaller
 
+      - name: Download and stage exiftool (for EXIF focal-length reads)
+        # Downloads the official Windows standalone exiftool.exe and copies
+        # it (flattened into its own folder, regardless of the zip's
+        # internal layout) so --add-data below bundles it at a known path;
+        # core.py's _find_exiftool() looks for it at
+        # <frozen app>/exiftool_bin/exiftool.exe at runtime. See
+        # read_focal_lengths_batch's docstring -- exifread (the previous
+        # approach) can't parse Fuji RAF files at all; exiftool can.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download" -OutFile exiftool.zip -UserAgent "Mozilla/5.0"
+          Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
+          $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
+          New-Item -ItemType Directory -Path exiftool_stage | Out-Null
+          Copy-Item $exe.FullName (Join-Path "exiftool_stage" "exiftool.exe")
+
       - name: Build bracket-cleaner.exe
         # Built from src/run_bracket_cleaner.py, not cli.py directly:
         # PyInstaller runs its target as a standalone top-level script, and
@@ -81,12 +105,14 @@ jobs:
         # the package and those relative imports work.
         # --collect-all rawpy bundles libraw's native DLL, which
         # PyInstaller's default import-scan otherwise misses.
+        # --add-data bundles the staged exiftool.exe (see the step above).
         shell: pwsh
         run: |
           pyinstaller --onefile --name bracket-cleaner `
             --paths src `
             --collect-all rawpy `
             --icon "src/bracket_cleaner/assets/icon.ico" `
+            --add-data "exiftool_stage;exiftool_bin" `
             src/run_bracket_cleaner.py
 
       - name: Upload build artifact
@@ -119,13 +145,26 @@ jobs:
           pip install ".[gui]"
           pip install pyinstaller
 
+      - name: Download and stage exiftool (for EXIF focal-length reads)
+        # See the same step in the build-cli job above for why.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-13.59_64.zip/download" -OutFile exiftool.zip -UserAgent "Mozilla/5.0"
+          Expand-Archive -Path exiftool.zip -DestinationPath exiftool_extracted
+          $exe = Get-ChildItem -Path exiftool_extracted -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "exiftool executable not found in downloaded zip" }
+          New-Item -ItemType Directory -Path exiftool_stage | Out-Null
+          Copy-Item $exe.FullName (Join-Path "exiftool_stage" "exiftool.exe")
+
       - name: Build Bracket-Cleaner-GUI.exe
         # Built from src/run_bracket_cleaner_gui.py for the same reason
         # the CLI build uses its own wrapper script (see that job's
         # comment above). --windowed suppresses the console window.
         # --add-data bundles the icon the GUI reads via importlib.resources
         # at runtime (for the window/taskbar icon), separately from --icon,
-        # which only sets the .exe file's own icon in Explorer.
+        # which only sets the .exe file's own icon in Explorer, and the
+        # staged exiftool.exe from the step above.
         shell: pwsh
         run: |
           pyinstaller --onefile --windowed --name Bracket-Cleaner-GUI `
@@ -133,6 +172,7 @@ jobs:
             --collect-all rawpy `
             --icon "src/bracket_cleaner/assets/icon.ico" `
             --add-data "src/bracket_cleaner/assets;bracket_cleaner/assets" `
+            --add-data "exiftool_stage;exiftool_bin" `
             src/run_bracket_cleaner_gui.py
 
       - name: Upload build artifact
