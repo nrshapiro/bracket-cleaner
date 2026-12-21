@@ -47,12 +47,26 @@ then **Run anyway**.
 
    Nothing is moved at this stage.
 
-2. **Review.** Click **Open Report**. If you disagree with a pick, open
-   `_bracket_decisions.json` in a text editor and flip `"action"` to
-   `"keep"` or `"move"` for the frame(s) you want to change.
+2. **Review.** Click **Open Report**. Every thumbnail has a checkbox
+   under it — checked means "move to holding," unchecked means "keep."
+   It starts out matching the tool's own pick; uncheck one you disagree
+   with, or check a different frame in the same set to make that the
+   keeper instead. The top of the report also shows an approximate size
+   of everything currently selected to move, which updates live as you
+   check/uncheck boxes. When you're happy, click **Save my overrides as
+   updated \_bracket_decisions.json** — most browsers let you save it
+   straight back over the original file in that folder; otherwise it
+   downloads, and you move it into the folder yourself, overwriting the
+   original, before applying. (You can also just edit
+   `_bracket_decisions.json` by hand instead, flipping `"action"` to
+   `"keep"` or `"move"` for any frame — the checkboxes are a shortcut
+   for that, not a replacement.) Leaving everything alone and running
+   Apply directly is always fine too — nothing on disk changes until
+   you do.
 
 3. **Apply.** Click **Apply Moves**. Every frame still marked `"move"`
-   goes into the holding folder; its `.xmp` sidecar travels with it.
+   goes into the holding folder; its sidecar files (`.xmp` and others,
+   see `SIDECAR_EXTS` in `core.py`) travel with it.
 
 ### Picking the best exposure
 

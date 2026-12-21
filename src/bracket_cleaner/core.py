@@ -134,6 +134,7 @@ ProgressCB = Optional[Callable[[str], None]]
 class Frame:
     path: Path
     mtime: float
+    size_bytes: int = 0
     sharpness: float = 0.0
     mean_brightness: float = 0.0
     clip_hi_pct: float = 0.0
@@ -195,6 +196,15 @@ class ScanResult:
     @property
     def n_move(self) -> int:
         return sum(1 for s in self.bracket_sets for f in s.frames if f.action == "move")
+
+    @property
+    def move_bytes(self) -> int:
+        """Approximate total size of frames currently marked "move" --
+        RAW files only, not their (much smaller) sidecars. Excludes
+        excluded_bursts, since nothing in those is marked for moving."""
+        return sum(
+            f.size_bytes for s in self.bracket_sets for f in s.frames if f.action == "move"
+        )
 
 
 @dataclass
@@ -278,7 +288,8 @@ def score_frame(path: Path):
     """Read a RAW file's embedded preview and score it. Returns a bare
     Frame on read failure (with .reason set), or (Frame, small_PIL_image)
     on success for thumbnail generation."""
-    f = Frame(path=path, mtime=path.stat().st_mtime)
+    st = path.stat()
+    f = Frame(path=path, mtime=st.st_mtime, size_bytes=st.st_size)
     try:
         with rawpy.imread(str(path)) as raw:
             thumb = raw.extract_thumb()
@@ -483,6 +494,105 @@ def scan_folder(
     return result
 
 
+def human_size(num_bytes: int) -> str:
+    """Approximate, human-readable size, e.g. 1_500_000_000 -> '1.40 GB'."""
+    if num_bytes >= 1e9:
+        return f"{num_bytes / 1e9:.2f} GB"
+    if num_bytes >= 1e6:
+        return f"{num_bytes / 1e6:.1f} MB"
+    if num_bytes >= 1e3:
+        return f"{num_bytes / 1e3:.0f} KB"
+    return f"{num_bytes} B"
+
+
+# JavaScript embedded in every report, making its per-frame checkboxes
+# live: it recomputes the selected-frames count/size as checkboxes are
+# toggled, and on "Save my overrides" rewrites the set/frame "action"
+# fields in a copy of the decisions JSON embedded in the page (see the
+# <script type="application/json" id="decisions-data"> tag build_report
+# writes) to match the checkbox states, then either saves it straight
+# back over _bracket_decisions.json (browsers that support
+# showSaveFilePicker, e.g. Chrome/Edge) or downloads it for you to move
+# into place yourself (other browsers). excluded_bursts aren't covered
+# by checkboxes -- hand-edit the JSON for those, same as before.
+#
+# Built as a plain string (not an f-string) so its many literal { }
+# braces need no doubling; only the __DECISIONS_JSON__ placeholder is
+# substituted in, via str.replace, when build_report writes the page.
+REPORT_SCRIPT = """
+<script type="application/json" id="decisions-data">__DECISIONS_JSON__</script>
+<script>
+(function () {
+  const decisions = JSON.parse(document.getElementById('decisions-data').textContent);
+
+  function humanSize(bytes) {
+    if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
+    if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + ' MB';
+    if (bytes >= 1e3) return (bytes / 1e3).toFixed(0) + ' KB';
+    return bytes + ' B';
+  }
+
+  function recompute() {
+    let bytes = 0, count = 0;
+    document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
+      if (cb.checked) {
+        bytes += parseInt(cb.dataset.size, 10) || 0;
+        count += 1;
+      }
+    });
+    const el = document.getElementById('live-count');
+    if (el) el.textContent = count + ' frame(s) currently selected to move \u2192 ~' + humanSize(bytes);
+  }
+
+  document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
+    cb.addEventListener('change', recompute);
+  });
+  recompute();
+
+  async function saveEdits() {
+    const setByIndex = {};
+    decisions.sets.forEach(function (s) { setByIndex[s.set] = s; });
+
+    document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
+      const bset = setByIndex[parseInt(cb.dataset.set, 10)];
+      if (!bset) return;
+      const frame = bset.frames.find(function (f) { return f.path === cb.dataset.path; });
+      if (frame) frame.action = cb.checked ? 'move' : 'keep';
+    });
+
+    const text = JSON.stringify(decisions, null, 2);
+    const filename = '_bracket_decisions.json';
+
+    if (window.showSaveFilePicker) {
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: filename });
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        alert('Saved. Run the apply step whenever you are ready.');
+        return;
+      } catch (e) {
+        // cancelled or unsupported in this context -- fall through
+      }
+    }
+
+    const blob = new Blob([text], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    alert('Downloaded ' + filename + ' -- move it into this folder, overwriting the original, before you run Apply.');
+  }
+
+  const btn = document.getElementById('save-edits-btn');
+  if (btn) btn.addEventListener('click', saveEdits);
+})();
+</script>
+"""
+
+
 def build_report(result: ScanResult) -> None:
     """Write _bracket_report.html and _bracket_decisions.json for one
     already-scanned ScanResult."""
@@ -494,8 +604,10 @@ def build_report(result: ScanResult) -> None:
         "Edit \"action\" to \"keep\" or \"move\" for any frame you want to "
         "flip, then re-apply. Do not edit set numbers or paths. "
         "excluded_bursts are left as \"keep\" and not touched by apply -- "
-        "edit their frames' actions too if you actually want to cull one."
-    ), "sets": [], "excluded_bursts": []}
+        "edit their frames' actions too if you actually want to cull one. "
+        "Or just check/uncheck boxes in _bracket_report.html and use its "
+        "\"Save my overrides\" button instead of hand-editing this file."
+    ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes}
 
     rows_html = []
     for bset in sets:
@@ -522,6 +634,7 @@ def build_report(result: ScanResult) -> None:
         for fr in bset.frames:
             border = "#2e7d32" if fr.action == "keep" else "#999"
             label = "KEEP" if fr.action == "keep" else "move \u2192 holding"
+            checked = "checked" if fr.action == "move" else ""
             thumbs_html += f"""
             <div class="frame">
               <img src="{fr.thumb_rel}" style="border:4px solid {border}">
@@ -530,6 +643,12 @@ def build_report(result: ScanResult) -> None:
                 clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
                 brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
               </div>
+              <label class="cb-label">
+                <input type="checkbox" class="frame-checkbox"
+                       data-set="{bset.index}" data-path="{fr.path.name}"
+                       data-size="{fr.size_bytes}" {checked}>
+                move to holding
+              </label>
             </div>"""
 
         merged_note = (
@@ -609,6 +728,10 @@ def build_report(result: ScanResult) -> None:
     n_sets = len(sets)
     n_hard = result.n_hard
     n_excluded = len(result.excluded_bursts)
+    # Guard against a filename ever containing a literal "</script>",
+    # which would otherwise prematurely close the embedded JSON block.
+    decisions_json = json.dumps(decisions).replace("</script", "<\\/script")
+    report_script = REPORT_SCRIPT.replace("__DECISIONS_JSON__", decisions_json)
 
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Bracket cleanup report</title>
@@ -629,24 +752,35 @@ h1 {{ font-size: 1.4em; }}
 .close-note {{ background:#3a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
 .singles ul {{ columns:3; font-size:.85em; }}
+.cb-label {{ display:block; margin-top:.4em; font-size:.8em; cursor:pointer; }}
+#save-edits-btn {{ margin-top:.6em; padding:.5em 1.2em; font-size:1em; cursor:pointer;
+  background:#2e7d32; color:#fff; border:none; border-radius:6px; }}
+#save-edits-btn:hover {{ background:#388e3c; }}
+#live-count {{ margin-top:.4em; color:#9ccc65; }}
 </style></head>
 <body>
 <h1>Bracket cleanup report &mdash; {folder}</h1>
 <div class="summary">
   {n_sets} bracket set(s) found &middot; {result.n_keep} frame(s) to keep &middot;
-  {result.n_move} frame(s) proposed for the holding folder &middot;
+  {result.n_move} frame(s) proposed for the holding folder (~{human_size(result.move_bytes)}) &middot;
   {len(singles)} single (non-bracket) file(s) left untouched
   {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
   {f" &middot; <b>{n_excluded} time-clustered group(s) left alone (likely panorama/burst)</b>" if n_excluded else ""}
   {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken — verify these</b>" if result.n_close_exposure else ""}
   <br><br>
-  Nothing has been moved yet. Review below, edit <code>{DECISIONS_JSON_NAME}</code>
-  if you want to flip any pick, then apply.
+  Nothing has been moved yet. Review below -- uncheck a pick you disagree with, or check a
+  different frame in its set, then click Save. Or edit <code>{DECISIONS_JSON_NAME}</code> by
+  hand if you prefer; either way, nothing changes on disk until you apply.
+  <br><br>
+  <button id="save-edits-btn">Save my overrides as updated {DECISIONS_JSON_NAME}</button>
+  <div id="live-count"></div>
 </div>
 {''.join(rows_html)}
 {excluded_html}
 {singles_html}
-</body></html>"""
+</body>
+{report_script}
+</html>"""
 
     result.html_path.write_text(html, encoding="utf-8")
     result.json_path.write_text(json.dumps(decisions, indent=2), encoding="utf-8")

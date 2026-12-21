@@ -13,10 +13,11 @@ from pathlib import Path
 from bracket_cleaner import core
 
 
-def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0):
+def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0):
     return core.Frame(
         path=path, mtime=mtime, mean_brightness=brightness,
         clip_hi_pct=clip_hi, clip_lo_pct=clip_lo, sharpness=sharpness,
+        size_bytes=size_bytes,
     )
 
 
@@ -492,3 +493,79 @@ def test_scan_folder_notes_hdr_pano_merge_for_fused_naming(tmp_path, monkeypatch
     assert bset.merged_file.name == "20161025 Thacher Park XT1A6789-HDR-Pano.dng"
     assert result.n_move == 2
     assert result.n_keep == 1
+
+
+def test_human_size_formats_at_appropriate_unit():
+    assert core.human_size(500) == "500 B"
+    assert core.human_size(9_500) == "10 KB"
+    assert core.human_size(2_500_000) == "2.5 MB"
+    assert core.human_size(2_500_000_000) == "2.50 GB"
+
+
+def test_scan_result_move_bytes_sums_only_moved_frames(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = [f"f{i}.raf" for i in range(3)]
+    brightnesses = [3.9, 15.4, 50.4]
+    sizes = [30_000_000, 31_000_000, 32_000_000]
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b, size_bytes=sz)
+        for i, (n, b, sz) in enumerate(zip(names, brightnesses, sizes))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert len(result.bracket_sets) == 1
+    # keeper is the brightest (50.4) frame, size 32_000_000 -- the other
+    # two (30M + 31M) are marked "move"
+    assert result.n_keep == 1
+    assert result.move_bytes == 30_000_000 + 31_000_000
+
+
+def test_build_report_includes_checkboxes_and_round_trippable_decisions(tmp_path, monkeypatch):
+    """The report's per-frame checkboxes default to the tool's own pick
+    (checked for "move", unchecked for "keep"), carry the right
+    data-size, and the embedded decisions JSON is exactly what's on
+    disk -- so a browser-side edit of the checkboxes starts from the
+    same data apply_folder() will eventually read."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["f0.raf", "f1.raf", "f2.raf"]
+    brightnesses = [3.9, 15.4, 50.4]
+    sizes = [10_000_000, 11_000_000, 12_000_000]
+    for n in names:
+        touch(folder / n)
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b, size_bytes=sz)
+        for i, (n, b, sz) in enumerate(zip(names, brightnesses, sizes))
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    html = result.html_path.read_text(encoding="utf-8")
+    assert 'class="frame-checkbox"' in html
+    assert 'data-path="f0.raf"' in html and 'data-size="10000000" checked' in html
+    assert 'data-path="f2.raf"' in html and 'data-size="12000000" >' in html  # keeper: unchecked
+    assert 'id="save-edits-btn"' in html
+    assert 'id="decisions-data"' in html
+
+    decisions_on_disk = json.loads(result.json_path.read_text(encoding="utf-8"))
+    assert decisions_on_disk["approx_move_bytes"] == 10_000_000 + 11_000_000
+
+    # The JSON embedded in the page for the "Save my overrides" button
+    # must match what's actually on disk, or a save from the report
+    # would silently diverge from the file apply_folder() reads.
+    marker_start = html.index('id="decisions-data">') + len('id="decisions-data">')
+    marker_end = html.index("</script>", marker_start)
+    embedded = json.loads(html[marker_start:marker_end])
+    assert embedded == decisions_on_disk
