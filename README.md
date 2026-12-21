@@ -47,22 +47,38 @@ then **Run anyway**.
 
    Nothing is moved at this stage.
 
-2. **Review.** Click **Open Report**. Every thumbnail has a checkbox
-   under it — checked means "move to holding," unchecked means "keep."
-   It starts out matching the tool's own pick; uncheck one you disagree
-   with, or check a different frame in the same set to make that the
-   keeper instead. The top of the report also shows an approximate size
-   of everything currently selected to move, which updates live as you
-   check/uncheck boxes. When you're happy, click **Save my overrides as
-   updated \_bracket_decisions.json** — most browsers let you save it
-   straight back over the original file in that folder; otherwise it
-   downloads, and you move it into the folder yourself, overwriting the
-   original, before applying. (You can also just edit
-   `_bracket_decisions.json` by hand instead, flipping `"action"` to
-   `"keep"` or `"move"` for any frame — the checkboxes are a shortcut
-   for that, not a replacement.) Leaving everything alone and running
-   Apply directly is always fine too — nothing on disk changes until
-   you do.
+2. **Review.** Click **Open Report**. The GUI quietly runs a small
+   local review server for this (127.0.0.1 only, stops when you close
+   the window) so the report's checkboxes can save with no dialog at
+   all — see "Live, dialog-free saves" below. Every thumbnail has a
+   checkbox under it — checked means "move to holding," unchecked means
+   "keep." It starts out matching the tool's own pick; uncheck one you
+   disagree with, or check a different frame in the same set to make
+   that the keeper instead. The top of the report also shows an
+   approximate size of everything currently selected to move, which
+   updates live as you check/uncheck boxes, and a checkbox of its own —
+   **"Don't process this folder at all"** — for when you decide an
+   entire folder (in a multi-folder recursive run) shouldn't be touched;
+   checking it and saving means Apply skips every frame there, however
+   its individual checkboxes are set. When you're happy, click **Save my
+   overrides as updated \_bracket_decisions.json**. (You can also just
+   edit `_bracket_decisions.json` by hand instead, flipping `"action"`
+   to `"keep"` or `"move"` for any frame, or adding `"skip_folder":
+   true` — the checkboxes are a shortcut for that, not a replacement.)
+   Leaving everything alone and running Apply directly is always fine
+   too — nothing on disk changes until you do.
+
+   **Live, dialog-free saves.** When the report is opened through the
+   local review server (the GUI does this automatically; from the CLI,
+   pass `--serve`), "Save my overrides" writes straight back to the
+   exact `_bracket_decisions.json` it came from — no save dialog, no
+   guessing where it landed. Reloading the page also re-reads the
+   current on-disk file rather than the scan-time snapshot, so it
+   reflects whatever you last saved. Opened as a plain local file
+   instead (no server), the button falls back to the browser's own save
+   dialog (which, depending on browser, may or may not let you choose
+   exactly where it goes — otherwise it downloads, and you move it into
+   the folder yourself, overwriting the original, before applying).
 
 3. **Apply.** Click **Apply Moves**. Every frame still marked `"move"`
    goes into the holding folder; its sidecar files (`.xmp` and others,
@@ -154,11 +170,14 @@ bracket-cleaner "L:\Photos\2024-06-16 Thacher"                 # scan
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse        # scan every subfolder too
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --apply           # move per the decisions file(s)
 bracket-cleaner "L:\Photos\2024-06-16 Thacher" --recurse --apply # apply across every subfolder
+bracket-cleaner "L:\Photos\2024-06-16 Thacher" --serve           # scan, then serve the report for live saves
 ```
 
 Run `bracket-cleaner --help` for the full flag list, including `--gap`
-(bracket-set time grouping, default 6 sec) and `--holding-folder`
-(default `_BracketCulls`).
+(bracket-set time grouping, default 6 sec), `--holding-folder`
+(default `_BracketCulls`), and `--serve` (see "Live, dialog-free saves"
+above -- prints a `http://127.0.0.1:...` URL to open, and keeps running
+until you press Enter).
 
 ---
 

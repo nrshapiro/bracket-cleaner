@@ -214,6 +214,9 @@ class ApplyResult:
     errors: list = field(default_factory=list)   # list[(Path, str)]
     holding_dir: Optional[Path] = None
     moved_names: list = field(default_factory=list)
+    # True when this folder's decisions file had "skip_folder": true --
+    # nothing in it was touched, regardless of any frame's own "action".
+    skipped: bool = False
 
 
 @dataclass
@@ -506,15 +509,31 @@ def human_size(num_bytes: int) -> str:
 
 
 # JavaScript embedded in every report, making its per-frame checkboxes
-# live: it recomputes the selected-frames count/size as checkboxes are
-# toggled, and on "Save my overrides" rewrites the set/frame "action"
-# fields in a copy of the decisions JSON embedded in the page (see the
-# <script type="application/json" id="decisions-data"> tag build_report
-# writes) to match the checkbox states, then either saves it straight
-# back over _bracket_decisions.json (browsers that support
-# showSaveFilePicker, e.g. Chrome/Edge) or downloads it for you to move
-# into place yourself (other browsers). excluded_bursts aren't covered
-# by checkboxes -- hand-edit the JSON for those, same as before.
+# (and the folder-level "don't process this folder" checkbox) live.
+#
+# Two modes, detected from location.protocol:
+#
+# - Server mode (page served over http:// by bracket_cleaner.server):
+#   on load, fetches this folder's _current_ _bracket_decisions.json
+#   from the server (GET /__decisions__) and syncs every checkbox to
+#   that -- so reloading the page always shows the true on-disk state,
+#   not the scan-time snapshot baked into the HTML. "Save my overrides"
+#   POSTs the updated JSON straight to /__save__, which the server
+#   writes directly to the exact decisions file for this folder. No
+#   dialog, no guessing whether it actually landed -- the response
+#   confirms the exact path written.
+#
+# - File mode (page opened directly as a local file, no server): works
+#   from the snapshot embedded in the page at scan time (see the
+#   <script type="application/json" id="decisions-data"> tag
+#   build_report writes). "Save my overrides" tries
+#   window.showSaveFilePicker (lets you pick where to save, e.g.
+#   straight back over the original -- Chrome/Edge only) and falls back
+#   to a plain download otherwise, which you then move into place
+#   yourself.
+#
+# Either way, excluded_bursts aren't covered by checkboxes -- hand-edit
+# the JSON for those.
 #
 # Built as a plain string (not an f-string) so its many literal { }
 # braces need no doubling; only the __DECISIONS_JSON__ placeholder is
@@ -523,7 +542,12 @@ REPORT_SCRIPT = """
 <script type="application/json" id="decisions-data">__DECISIONS_JSON__</script>
 <script>
 (function () {
-  const decisions = JSON.parse(document.getElementById('decisions-data').textContent);
+  let decisions = JSON.parse(document.getElementById('decisions-data').textContent);
+  const serverMode = location.protocol === 'http:' || location.protocol === 'https:';
+  // This page's own folder, relative to the server root -- e.g. a page
+  // at /2016-10-25 Thacher Park/_bracket_report.html has rel
+  // "/2016-10-25 Thacher Park". Only meaningful in server mode.
+  const rel = decodeURIComponent(location.pathname).replace(/\\/[^\\/]*$/, '');
 
   function humanSize(bytes) {
     if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
@@ -532,22 +556,64 @@ REPORT_SCRIPT = """
     return bytes + ' B';
   }
 
-  function recompute() {
-    let bytes = 0, count = 0;
+  function syncCheckboxesFromDecisions() {
+    const setByIndex = {};
+    decisions.sets.forEach(function (s) { setByIndex[s.set] = s; });
     document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
-      if (cb.checked) {
-        bytes += parseInt(cb.dataset.size, 10) || 0;
-        count += 1;
-      }
+      const bset = setByIndex[parseInt(cb.dataset.set, 10)];
+      const frame = bset && bset.frames.find(function (f) { return f.path === cb.dataset.path; });
+      if (frame) cb.checked = frame.action === 'move';
     });
+    const skipCb = document.getElementById('skip-folder-checkbox');
+    if (skipCb) skipCb.checked = !!decisions.skip_folder;
+  }
+
+  function recompute() {
+    const skipCb = document.getElementById('skip-folder-checkbox');
+    const skipped = skipCb && skipCb.checked;
+    let bytes = 0, count = 0;
+    if (!skipped) {
+      document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
+        if (cb.checked) {
+          bytes += parseInt(cb.dataset.size, 10) || 0;
+          count += 1;
+        }
+      });
+    }
     const el = document.getElementById('live-count');
-    if (el) el.textContent = count + ' frame(s) currently selected to move \u2192 ~' + humanSize(bytes);
+    if (el) {
+      el.textContent = skipped
+        ? 'This whole folder is marked to skip -- nothing will be moved here on Apply.'
+        : count + ' frame(s) currently selected to move \u2192 ~' + humanSize(bytes);
+    }
   }
 
   document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
     cb.addEventListener('change', recompute);
   });
-  recompute();
+  const skipCbInit = document.getElementById('skip-folder-checkbox');
+  if (skipCbInit) skipCbInit.addEventListener('change', recompute);
+
+  function setStatus(text) {
+    const el = document.getElementById('save-status');
+    if (el) el.textContent = text;
+  }
+
+  if (serverMode) {
+    fetch('/__decisions__?rel=' + encodeURIComponent(rel))
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data) {
+          decisions = data;
+          syncCheckboxesFromDecisions();
+          setStatus('Loaded current picks from disk.');
+        }
+        recompute();
+      })
+      .catch(function () { recompute(); });
+  } else {
+    recompute();
+  }
 
   async function saveEdits() {
     const setByIndex = {};
@@ -559,9 +625,30 @@ REPORT_SCRIPT = """
       const frame = bset.frames.find(function (f) { return f.path === cb.dataset.path; });
       if (frame) frame.action = cb.checked ? 'move' : 'keep';
     });
+    const skipCb = document.getElementById('skip-folder-checkbox');
+    decisions.skip_folder = !!(skipCb && skipCb.checked);
 
     const text = JSON.stringify(decisions, null, 2);
     const filename = '_bracket_decisions.json';
+
+    if (serverMode) {
+      try {
+        const resp = await fetch('/__save__?rel=' + encodeURIComponent(rel), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: text,
+        });
+        const data = await resp.json();
+        if (resp.ok && data.ok) {
+          setStatus('Saved to ' + data.path + ' (' + new Date().toLocaleTimeString() + ').');
+        } else {
+          setStatus('Save failed: ' + (data.error || resp.status));
+        }
+      } catch (e) {
+        setStatus('Save failed: ' + e);
+      }
+      return;
+    }
 
     if (window.showSaveFilePicker) {
       try {
@@ -569,7 +656,7 @@ REPORT_SCRIPT = """
         const writable = await handle.createWritable();
         await writable.write(text);
         await writable.close();
-        alert('Saved. Run the apply step whenever you are ready.');
+        setStatus('Saved. Run the apply step whenever you are ready.');
         return;
       } catch (e) {
         // cancelled or unsupported in this context -- fall through
@@ -583,7 +670,7 @@ REPORT_SCRIPT = """
     document.body.appendChild(a);
     a.click();
     a.remove();
-    alert('Downloaded ' + filename + ' -- move it into this folder, overwriting the original, before you run Apply.');
+    setStatus('Downloaded ' + filename + ' -- move it into this folder, overwriting the original, before you run Apply.');
   }
 
   const btn = document.getElementById('save-edits-btn');
@@ -606,8 +693,11 @@ def build_report(result: ScanResult) -> None:
         "excluded_bursts are left as \"keep\" and not touched by apply -- "
         "edit their frames' actions too if you actually want to cull one. "
         "Or just check/uncheck boxes in _bracket_report.html and use its "
-        "\"Save my overrides\" button instead of hand-editing this file."
-    ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes}
+        "\"Save my overrides\" button instead of hand-editing this file. "
+        "skip_folder: true means ignore every frame's action here and move "
+        "nothing in this folder at all."
+    ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes,
+        "skip_folder": False}
 
     rows_html = []
     for bset in sets:
@@ -772,8 +862,13 @@ h1 {{ font-size: 1.4em; }}
   different frame in its set, then click Save. Or edit <code>{DECISIONS_JSON_NAME}</code> by
   hand if you prefer; either way, nothing changes on disk until you apply.
   <br><br>
+  <label class="cb-label" style="font-size:.95em;">
+    <input type="checkbox" id="skip-folder-checkbox">
+    Don't process this folder at all (skip every frame here on Apply, even ones marked "move")
+  </label>
   <button id="save-edits-btn">Save my overrides as updated {DECISIONS_JSON_NAME}</button>
   <div id="live-count"></div>
+  <div id="save-status" style="font-size:.85em;color:#999;margin-top:.3em;"></div>
 </div>
 {''.join(rows_html)}
 {excluded_html}
@@ -864,6 +959,14 @@ def apply_folder(
     decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
     holding = folder / holding_name
     result = ApplyResult(folder=folder)
+
+    if decisions.get("skip_folder"):
+        # Marked "don't process this folder" in the report -- leave
+        # every frame here alone, whatever any individual "action" says.
+        result.skipped = True
+        if progress_cb:
+            progress_cb(f"{folder}: skipped (marked \"don't process this folder\")")
+        return result
 
     for bset in decisions["sets"]:
         for fr in bset["frames"]:

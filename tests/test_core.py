@@ -178,6 +178,32 @@ def test_apply_folder_moves_marked_frames_and_sidecars(tmp_path):
     assert (holding / "move2.raf").exists()
 
 
+def test_apply_folder_respects_skip_folder_flag(tmp_path):
+    # "Don't process this folder" from the report: nothing moves, no
+    # matter what any individual frame's "action" says.
+    folder = tmp_path / "shoot"
+    move1 = touch(folder / "move1.raf", b"move1-data")
+
+    decisions = {
+        "_comment": "test",
+        "skip_folder": True,
+        "sets": [{
+            "set": 1,
+            "merged_file": None,
+            "needs_manual_hdr_merge": False,
+            "frames": [{"path": "move1.raf", "action": "move"}],
+        }],
+    }
+    (folder / core.DECISIONS_JSON_NAME).write_text(json.dumps(decisions), encoding="utf-8")
+
+    result = core.apply_folder(folder, holding_name="_Culls")
+
+    assert result.skipped is True
+    assert result.moved == 0
+    assert move1.exists()
+    assert not (folder / "_Culls").exists()
+
+
 def test_apply_folder_moves_non_xmp_sidecar_too(tmp_path):
     # Generalized sidecar handling: any extension in SIDECAR_EXTS travels
     # with its frame, not just .xmp -- here a DxO PhotoLab .dop sidecar.

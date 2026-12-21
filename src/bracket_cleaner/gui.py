@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
-from . import __version__, config, core
+from . import __version__, config, core, server as review_server
 
 
 def _app_icon() -> QIcon:
@@ -223,6 +223,10 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._index_path: Path | None = None
         self._single_report_path: Path | None = None
+        self._scan_root: Path | None = None
+        self._server = None
+        self._server_port: int | None = None
+        self._server_root: Path | None = None
 
     def show_about(self):
         QMessageBox.information(
@@ -271,6 +275,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
         self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
+        self._scan_root = folder
         self._start_busy()
 
         self.thread = QThread()
@@ -317,8 +322,38 @@ class MainWindow(QMainWindow):
 
     def open_report(self):
         path = self._index_path or self._single_report_path
-        if path and path.exists():
+        if not (path and path.exists()):
+            return
+        root = self._scan_root
+        if root is None or not root.is_dir():
+            # Shouldn't normally happen (root is set right before any
+            # scan that could produce a report) -- fall back to a plain
+            # file:// open rather than guessing at a server root.
             webbrowser.open(path.as_uri())
+            return
+
+        if self._server is not None and self._server_root != root:
+            self._server.shutdown()
+            self._server = None
+
+        if self._server is None:
+            try:
+                self._server, self._server_port = review_server.start_server(root)
+                self._server_root = root
+            except OSError as e:
+                self.log.append(f"Couldn't start the local review server ({e}) -- "
+                                 "opening the report as a plain file instead.")
+                webbrowser.open(path.as_uri())
+                return
+
+        rel = path.relative_to(root).as_posix()
+        webbrowser.open(f"http://127.0.0.1:{self._server_port}/{rel}")
+
+    def closeEvent(self, event):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server = None
+        super().closeEvent(event)
 
     def start_apply(self):
         folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
@@ -356,6 +391,7 @@ class MainWindow(QMainWindow):
 
         total_moved = sum(r.moved for r in results)
         total_errors = sum(len(r.errors) for r in results)
+        total_skipped = sum(1 for r in results if r.skipped)
 
         if log_path:
             self._last_log_path = log_path
@@ -369,6 +405,8 @@ class MainWindow(QMainWindow):
             return
         self.log.append(f"Applied {len(results)} folder(s).")
         self.log.append(f"Moved {total_moved} file(s) total.")
+        if total_skipped:
+            self.log.append(f"{total_skipped} folder(s) skipped (marked \"don't process\").")
         if total_errors:
             self.log.append(f"\n{total_errors} error(s):")
             for r in results:
@@ -378,6 +416,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Done",
             f"Moved {total_moved} file(s) across {len(results)} folder(s)."
+            + (f"\n\n{total_skipped} folder(s) skipped (marked \"don't process\")." if total_skipped else "")
             + (f"\n\n{total_errors} error(s) -- see the log." if total_errors else "")
             + (f"\n\nLog: {log_path}" if log_path else "")
         )

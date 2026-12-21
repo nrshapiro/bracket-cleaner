@@ -12,7 +12,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import __version__, core
+from . import __version__, core, server as review_server
 
 
 def main(argv=None) -> int:
@@ -51,6 +51,13 @@ def main(argv=None) -> int:
         help=f"Name of the holding folder, created inside each scanned folder (default {core.DEFAULT_HOLDING_FOLDER})",
     )
     ap.add_argument(
+        "--serve", action="store_true",
+        help="After scanning, start a local review server and print its URL instead of just "
+             "writing the report to disk. Lets the report's \"Save my overrides\" checkboxes "
+             "write straight back to the right _bracket_decisions.json with no save dialog. "
+             "Keeps running (Ctrl+C or Enter to stop) until you're done reviewing.",
+    )
+    ap.add_argument(
         "--tiebreak-close-groups", action="store_true",
         help="Also pick a keeper for time-clustered groups whose exposure barely varies, instead of "
              "leaving them alone. Those groups are often a panorama sweep or same-exposure burst, not "
@@ -81,8 +88,11 @@ def main(argv=None) -> int:
 
         total_moved = sum(r.moved for r in apply_results)
         total_errors = sum(len(r.errors) for r in apply_results)
+        total_skipped = sum(1 for r in apply_results if r.skipped)
         print(f"\nScanned {len(decision_folders)} folder(s) with decisions.")
         print(f"Moved {total_moved} file(s) total.")
+        if total_skipped:
+            print(f"{total_skipped} folder(s) skipped (marked \"don't process this folder\").")
         if total_errors:
             print(f"{total_errors} error(s):")
             for r in apply_results:
@@ -121,10 +131,26 @@ def main(argv=None) -> int:
     n_close = sum(r.n_close_exposure for r in scan_results)
     if n_close:
         print(f"{n_close} close-exposure set(s) tie-broken -- verify these before applying.")
+    report_path = index_path or scan_results[0].html_path
     if index_path:
         print(f"Index: {index_path}")
     else:
         print(f"Report: {scan_results[0].html_path}")
+
+    if args.serve:
+        server, port = review_server.start_server(folder)
+        rel = report_path.relative_to(folder).as_posix()
+        url = f"http://127.0.0.1:{port}/{rel}"
+        print(f"\nReview server running -- open: {url}")
+        print("\"Save my overrides\" in the report writes straight back to the right "
+              "_bracket_decisions.json, no save dialog.")
+        print("Press Enter when you're done reviewing to stop the server...")
+        try:
+            input()
+        except (KeyboardInterrupt, EOFError):
+            pass
+        server.shutdown()
+
     return 0
 
 
