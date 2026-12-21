@@ -100,13 +100,22 @@ HDR_RATIO_THRESH = 0.5
 # ExcludedBurst.
 MIN_BRACKET_SPREAD_RATIO = 2.5
 
-# Pulls a "this frame came from the same camera/sequence" tag out of a
-# filename's trailing letter-code before its frame number -- "XT1A" from
-# "...XT1A6874.RAF", "N71K" from "...N71K7504.NEF". Two cameras shooting
-# the same scene minutes apart can interleave within --gap by sheer
-# coincidence, and if their brightness happens to ramp, nothing else
-# would catch it. See camera_tag() below.
-CAMERA_TAG_RE = re.compile(r"([A-Za-z]{2,})\d+$")
+# Neil's own camera/body prefix codes, verbatim from his nrs_photoutils
+# library's PREFIXES constant (used there, case-sensitively, exactly
+# like this). These routinely embed a digit inside the code itself
+# (XT1A, N71K, XT20A, FZIK...), which is exactly why a naive "run of
+# letters right before the frame number" guess can't reliably isolate
+# the camera code from the frame digits that follow it -- a prior
+# version of this regex failed to match any of these real codes at
+# all, and only looked correct by coincidence when two cameras also
+# happened to use different file extensions. Order matters: longer,
+# more specific codes are tried before the generic single-letter
+# fallback class at the end, same as his own regex.
+_NRS_CAMERA_PREFIXES = (
+    r"XS10|XH1A|XT1A?|XT(?:20|30)[AB]?|EM5ii|OMD(?:-EM5ii)?|PXL_|"
+    r"N71?K|FZ[I1]?K|D6C|DPC|CRW_|IMG|DSC|GV|RX|S1C|[RSNXDYZ]"
+)
+CAMERA_TAG_RE = re.compile(rf"({_NRS_CAMERA_PREFIXES})")
 
 DEFAULT_GAP_SECONDS = 6.0
 DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
@@ -293,21 +302,24 @@ def score_frame(path: Path):
 
 
 def camera_tag(path: Path) -> str:
-    """Best-effort "same camera" tag for a frame, from its filename's
-    trailing letter-code (if any) plus its extension -- e.g. "xt1a.raf"
-    for "...XT1A6874.RAF", "n71k.nef" for "...N71K7504.NEF". Frames from
-    two different tags are never merged into one bracket set even if
-    they land in the same time/brightness window -- real-world case: a
-    Nikon body and a Fuji body shooting the same scene, their frames
-    interleaving within --gap by coincidence, with brightness that
-    happened to ramp across the mixed set (see Set 6, Thacher Park
-    2016-10-25: two Nikon frames + two Fuji frames wrongly merged).
-    When no letter-code is found (purely numeric frame names), this
-    falls back to the extension alone, which still separates different
-    RAW formats shot the same day."""
+    """Same-camera tag for a frame, matched against Neil's own
+    archive-naming camera/body codes (see _NRS_CAMERA_PREFIXES above),
+    plus its extension -- e.g. "xt1a.raf" for "...XT1A6874.RAF",
+    "n71k.nef" for "...N71K7504.NEF". Frames from two different tags are
+    never merged into one bracket set even if they land in the same
+    time/brightness window -- real-world case: a Nikon body and a Fuji
+    body shooting the same scene, their frames interleaving within
+    --gap by coincidence, with brightness that happened to ramp across
+    the mixed set (see Set 6, Thacher Park 2016-10-25: two Nikon frames
+    + two Fuji frames wrongly merged). When no known code is found,
+    this falls back to the extension alone, which still separates
+    different RAW formats shot the same day -- though two bodies
+    sharing both an unrecognized code pattern and an extension would
+    not be told apart; send over more of the naming scheme if that
+    comes up."""
     m = CAMERA_TAG_RE.search(path.stem)
-    code = m.group(1).lower() if m else ""
-    return f"{code}{path.suffix.lower()}"
+    code = m.group(1) if m else ""
+    return f"{code.lower()}{path.suffix.lower()}"
 
 
 def group_into_sets(raws, gap_seconds: float):

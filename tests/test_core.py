@@ -297,6 +297,18 @@ def test_camera_tag_distinguishes_different_cameras():
     assert core.camera_tag(Path("...XT1A6874.RAF")) == fuji
 
 
+def test_camera_tag_distinguishes_two_bodies_sharing_an_extension():
+    # The case the old "run of letters before the digits" regex could
+    # never catch: two different Fuji bodies, both .RAF, both with a
+    # digit embedded in the body code itself (XT20A vs XT30B) -- a
+    # pure-letter-class guess can't isolate either code from the frame
+    # number that follows it, but Neil's real camera-prefix list can.
+    a = core.camera_tag(Path("XT20A1234.RAF"))
+    b = core.camera_tag(Path("XT30B5678.RAF"))
+    assert a != b
+    assert core.camera_tag(Path("XT20A9999.RAF")) == a
+
+
 def test_scan_folder_never_merges_frames_from_different_cameras(tmp_path, monkeypatch):
     """Reproduces the real bug: Thacher Park 2016-10-25, Set 6. Two Nikon
     frames and two Fuji frames happened to fire within --gap of each other
