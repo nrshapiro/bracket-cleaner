@@ -140,6 +140,22 @@ DECISIONS_JSON_NAME = "_bracket_decisions.json"
 THUMBS_DIR_NAME = "_bracket_thumbs"
 INDEX_HTML_NAME = "_bracket_report_index.html"
 
+# RAW files carry their own shot-time orientation in rawpy's
+# raw.sizes.flip (LibRaw/dcraw's internal convention, restricted to
+# these four values -- NOT the same numbering as the dcraw -t CLI flag):
+#   0 = no rotation needed, 3 = 180 deg, 5 = 90 deg CCW, 6 = 90 deg CW.
+# The embedded preview JPEG rawpy hands back is stored sensor-native --
+# it is NOT pre-rotated -- so without this, a portrait-held shot shows
+# up sideways in the report, and worse, can get silently grouped into
+# the same bracket set as landscape-held frames shot moments apart.
+# Maps each non-zero flip value to the PIL transpose that makes the
+# embedded thumbnail display upright.
+ORIENTATION_ROTATE_FOR_FLIP = {
+    3: Image.Transpose.ROTATE_180,
+    5: Image.Transpose.ROTATE_90,
+    6: Image.Transpose.ROTATE_270,
+}
+
 ProgressCB = Optional[Callable[[str], None]]
 
 
@@ -155,6 +171,7 @@ class Frame:
     thumb_rel: str = ""
     action: str = "move"          # "keep" or "move" -- default until scored
     reason: str = ""
+    orientation: str = "landscape"   # "landscape" or "portrait" -- see score_frame
 
 
 @dataclass
@@ -315,12 +332,18 @@ def score_frame(path: Path):
     try:
         with rawpy.imread(str(path)) as raw:
             thumb = raw.extract_thumb()
+            flip = raw.sizes.flip
         if thumb.format.name != "JPEG":
             raise ValueError(f"non-JPEG thumb ({thumb.format.name})")
         img = Image.open(io.BytesIO(thumb.data)).convert("RGB")
     except Exception as e:
         f.reason = f"could not read preview ({e})"
         return f
+
+    rotate = ORIENTATION_ROTATE_FOR_FLIP.get(flip)
+    if rotate is not None:
+        img = img.transpose(rotate)
+    f.orientation = "portrait" if flip in (5, 6) else "landscape"
 
     arr = np.array(img)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -361,8 +384,11 @@ def group_into_sets(raws, gap_seconds: float):
     split further on a sudden brightness drop -- AEB brackets fired back to
     back with too little pause to separate by timestamp alone still show a
     clear ramp reset (dark end of one bracket to dark start of the next) --
-    and on a change of camera_tag, so two cameras' frames that happen to
-    interleave in time are never merged into one set."""
+    on a change of camera_tag, so two cameras' frames that happen to
+    interleave in time are never merged into one set, and on a change of
+    orientation (landscape vs portrait), so a camera rotated between shots
+    -- e.g. mid-panorama -- never has a portrait frame merged into an
+    otherwise-landscape set or vice versa."""
     frames_sorted = sorted(raws, key=lambda fr: fr.mtime)
     time_runs, current = [], []
     for fr in frames_sorted:
@@ -382,7 +408,8 @@ def group_into_sets(raws, gap_seconds: float):
                 and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO
             )
             camera_changed = camera_tag(prev.path) != camera_tag(fr.path)
-            if brightness_reset or camera_changed:
+            orientation_changed = prev.orientation != fr.orientation
+            if brightness_reset or camera_changed or orientation_changed:
                 sub.append(cur)
                 cur = []
             cur.append(fr)
@@ -862,13 +889,16 @@ def build_report(result: ScanResult) -> None:
             border = "#2e7d32" if fr.action == "keep" else "#999"
             label = "KEEP" if fr.action == "keep" else "move \u2192 holding"
             checked = "checked" if fr.action == "move" else ""
+            orientation_note = (
+                ' &middot; <b style="color:#c9a227">portrait</b>' if fr.orientation == "portrait" else ""
+            )
             thumbs_html += f"""
             <div class="frame">
               <img src="{fr.thumb_rel}" style="border:4px solid {border}">
               <div class="label" style="color:{border}">{label}</div>
               <div class="meta">{fr.path.name}<br>
                 clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
-                brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
+                brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}{orientation_note}
               </div>
               <label class="cb-label">
                 <input type="checkbox" class="frame-checkbox"

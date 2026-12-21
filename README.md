@@ -175,6 +175,19 @@ individually linked back to that one merge file (there's no reliable
 way to know how many stops it covers), but that doesn't change what
 gets kept or moved.
 
+### Portrait frames never mix into a landscape group (or vice versa)
+
+A frame's shot-time orientation (read from the RAW file itself, not
+guessed from its thumbnail) splits groups the same way a camera change
+does: a portrait-held frame is never merged into the same bracket set
+*or* panorama/burst group as landscape-held frames shot moments
+earlier or later, even if the timing and brightness would otherwise
+look like a continuous sequence. The report also labels any portrait
+frame's thumbnail so you can spot it at a glance, and its thumbnail is
+rotated upright for display (previews are stored sensor-native and
+aren't pre-rotated, so without this a portrait shot would look sideways
+in the contact sheet).
+
 ### Frames from more than one camera
 
 If two cameras were used on the same shoot and their frames happen to

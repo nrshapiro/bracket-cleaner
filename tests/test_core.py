@@ -13,11 +13,12 @@ from pathlib import Path
 from bracket_cleaner import core
 
 
-def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0):
+def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0,
+               orientation="landscape"):
     return core.Frame(
         path=path, mtime=mtime, mean_brightness=brightness,
         clip_hi_pct=clip_hi, clip_lo_pct=clip_lo, sharpness=sharpness,
-        size_bytes=size_bytes,
+        size_bytes=size_bytes, orientation=orientation,
     )
 
 
@@ -41,6 +42,23 @@ def test_group_into_sets_splits_back_to_back_brackets_on_brightness_reset():
     ]
     groups = core.group_into_sets(frames, gap_seconds=6.0)
     assert [len(g) for g in groups] == [5, 5]
+
+
+def test_group_into_sets_splits_on_orientation_change():
+    # Five frames, close together in time, brightness ramping smoothly
+    # (no brightness-reset split) -- but one frame in the middle was
+    # shot with the camera rotated to portrait. It must never land in
+    # the same set as the landscape frames on either side of it.
+    frames = [
+        make_frame(Path("f0.raf"), 0, brightness=20, orientation="landscape"),
+        make_frame(Path("f1.raf"), 1, brightness=22, orientation="landscape"),
+        make_frame(Path("f2.raf"), 2, brightness=24, orientation="portrait"),
+        make_frame(Path("f3.raf"), 3, brightness=26, orientation="landscape"),
+        make_frame(Path("f4.raf"), 4, brightness=28, orientation="landscape"),
+    ]
+    groups = core.group_into_sets(frames, gap_seconds=6.0)
+    assert [len(g) for g in groups] == [2, 1, 2]
+    assert [fr.path.name for fr in groups[1]] == ["f2.raf"]
 
 
 def test_choose_keeper_picks_brightest_within_budget():
@@ -405,6 +423,44 @@ def test_scan_folder_never_merges_frames_from_different_cameras(tmp_path, monkey
     # the safe outcome, versus the original bug's 3 files queued for
     # the holding folder.
     assert result.n_move == 0
+
+
+def test_scan_folder_never_merges_portrait_frame_into_landscape_set(tmp_path, monkeypatch):
+    """Reproduces the real case Neil flagged: a multi-frame panorama sweep
+    where one frame was shot rotated to portrait (a vertical slice of a
+    library aisle) between otherwise-landscape frames. Even though the
+    frames are close in time and their brightness happens to ramp enough
+    to clear MIN_BRACKET_SPREAD_RATIO, the portrait frame must never be
+    merged into the same bracket set (or excluded burst) as the
+    landscape frames on either side of it."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = [f"XS10.1242{i}.RAF" for i in range(5)]
+    mtimes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    brightnesses = [40.0, 60.0, 90.0, 60.0, 40.0]  # ramps enough to clear the spread bar
+    orientations = ["landscape", "landscape", "portrait", "landscape", "landscape"]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b, orientation=o)
+        for n, t, b, o in zip(names, mtimes, brightnesses, orientations)
+    }
+
+    def fake_score_frame(path):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    groups = result.bracket_sets + [
+        type("G", (), {"frames": b.frames})() for b in result.excluded_bursts
+    ]
+    for g in groups:
+        assert len({fr.orientation for fr in g.frames}) == 1
+    # The portrait frame is on its own -- a single, never bracketed with
+    # anything (a lone frame is left alone no matter its orientation).
+    assert [fr.path.name for fr in result.singles] == ["XS10.12422.RAF"]
 
 
 def test_tiebreak_close_groups_off_by_default_leaves_burst_untouched(tmp_path, monkeypatch):
