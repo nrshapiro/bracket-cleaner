@@ -1336,6 +1336,14 @@ def write_index(root: Path, scan_results: list) -> Optional[Path]:
     """Write a top-level index page linking to every per-folder report
     found under root, when there's more than one. Returns the index path,
     or None if there was nothing (0 or 1 folder with raw files) to index."""
+    # discover_shoot_folders()/scan_folder() both resolve their root before
+    # walking, so every r.html_path/r.folder below is already a resolved
+    # path -- resolve here too, or a caller that passes an unresolved
+    # junction/symlink root (e.g. gui.py's ScanWorker, which keeps the raw
+    # folder the user picked) makes os.path.relpath()/Path.relative_to()
+    # below raise ValueError the moment the resolved target happens to be
+    # on a different drive letter than the unresolved junction mount point.
+    root = root.resolve()
     with_sets = [r for r in scan_results if r.n_raw > 0]
     if len(with_sets) < 2:
         return None

@@ -1085,3 +1085,56 @@ def test_build_report_includes_group_toggle_buttons(tmp_path, monkeypatch):
     html = result.html_path.read_text(encoding="utf-8")
     assert 'class="group-all-keep" data-set="1"' in html
     assert 'class="group-all-move" data-set="1"' in html
+
+
+def test_write_index_links_each_folders_report(tmp_path):
+    root = tmp_path / "root"
+    sub_a = root / "a"
+    sub_b = root / "b"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    (sub_a / core.REPORT_HTML_NAME).write_text("a", encoding="utf-8")
+    (sub_b / core.REPORT_HTML_NAME).write_text("b", encoding="utf-8")
+
+    results = [
+        core.ScanResult(folder=sub_a, n_raw=2, html_path=sub_a / core.REPORT_HTML_NAME),
+        core.ScanResult(folder=sub_b, n_raw=3, html_path=sub_b / core.REPORT_HTML_NAME),
+    ]
+    index_path = core.write_index(root, results)
+
+    assert index_path == root / core.INDEX_HTML_NAME
+    html = index_path.read_text(encoding="utf-8")
+    assert 'href="a/' + core.REPORT_HTML_NAME in html
+    assert 'href="b/' + core.REPORT_HTML_NAME in html
+
+
+def test_write_index_resolves_an_unresolved_junction_like_root(tmp_path):
+    # Regression: scan_folder()/discover_shoot_folders() both resolve
+    # their root before walking, so a ScanResult's folder/html_path are
+    # always under the *resolved* tree. gui.py's ScanWorker, though,
+    # calls write_index(self.folder, ...) with the raw, unresolved
+    # folder the user picked in the GUI -- if that's a junction/symlink,
+    # root and the resolved html_path can even land on different drive
+    # letters, and os.path.relpath()/Path.relative_to() raised an
+    # uncaught ValueError ("path is on mount 'E:', start on mount
+    # 'C:'") the moment that happened on Neil's real C: drive.
+    real_dir = tmp_path / "real_target"
+    sub = real_dir / "sub"
+    sub.mkdir(parents=True)
+    (sub / core.REPORT_HTML_NAME).write_text("x", encoding="utf-8")
+    other_sub = real_dir / "other"
+    other_sub.mkdir(parents=True)
+    (other_sub / core.REPORT_HTML_NAME).write_text("y", encoding="utf-8")
+
+    junction = tmp_path / "junction_point"
+    junction.symlink_to(real_dir, target_is_directory=True)
+
+    results = [
+        core.ScanResult(folder=sub, n_raw=1, html_path=sub / core.REPORT_HTML_NAME),
+        core.ScanResult(folder=other_sub, n_raw=1, html_path=other_sub / core.REPORT_HTML_NAME),
+    ]
+    # Must not raise, even though `junction` (unresolved) is never an
+    # ancestor of `sub`/`other_sub` (which are already resolved).
+    index_path = core.write_index(junction, results)
+    assert index_path == junction.resolve() / core.INDEX_HTML_NAME
+    assert index_path.exists()
