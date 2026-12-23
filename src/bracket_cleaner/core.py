@@ -177,6 +177,19 @@ ORIENTATION_ROTATE_FOR_FLIP = {
 # see content_hash_of's docstring for the hashing scheme itself.
 CONTENT_HASH_SPLIT_THRESHOLD = 20
 
+# Same idea, used by classify_close_exposure_group to tell a panorama
+# sweep from a same-framing safety burst within a close-exposure
+# (excluded) group -- see that function's docstring. Kept as a separate
+# constant from CONTENT_HASH_SPLIT_THRESHOLD, even though it starts at
+# the same value, because the two are tuned for different jobs (mid-run
+# splitting vs. whole-group classification) and may need to diverge.
+# NOT YET VERIFIED against real panorama/burst examples -- this starts
+# as informational only (see ExcludedBurst.classification), surfaced in
+# the report for Neil to check against folders with a known answer
+# (e.g. the Adirondacks/Elk Lake panorama that exposed the original
+# close-exposure bug) before it's trusted to drive any automatic move.
+PANORAMA_CONTENT_HASH_THRESHOLD = 20
+
 ProgressCB = Optional[Callable[[str], None]]
 
 
@@ -223,9 +236,17 @@ class ExcludedBurst:
     exposure bracket because its brightness barely varies -- most likely
     a panorama sweep or a locked-exposure burst, not AEB. Nothing in it is
     touched; it's surfaced in the report purely so you can confirm that's
-    what it actually is."""
+    what it actually is.
+
+    classification is a best-effort label from classify_close_exposure_group
+    ("panorama_likely", "burst_likely", or "unknown") -- informational only
+    for now. Nothing reads it to change what gets moved; it exists so the
+    label can be checked against folders you already know the answer for
+    before it's ever wired up to drive automation."""
     frames: list = field(default_factory=list)
     spread_ratio: float = 1.0
+    classification: str = "unknown"
+    max_content_hash_distance: int = 0
 
 
 @dataclass
@@ -252,6 +273,14 @@ class ScanResult:
     @property
     def n_close_exposure(self) -> int:
         return sum(1 for s in self.bracket_sets if s.close_exposure)
+
+    @property
+    def n_panorama_likely(self) -> int:
+        return sum(1 for b in self.excluded_bursts if b.classification == "panorama_likely")
+
+    @property
+    def n_burst_likely(self) -> int:
+        return sum(1 for b in self.excluded_bursts if b.classification == "burst_likely")
 
     @property
     def n_keep(self) -> int:
@@ -464,6 +493,51 @@ def content_hash_of(gray: np.ndarray) -> int:
 
 def hamming_distance(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
+
+
+def classify_close_exposure_group(
+    frames, threshold: float = PANORAMA_CONTENT_HASH_THRESHOLD
+) -> tuple[str, int]:
+    """Best-effort label for a close-exposure (excluded) group: is this
+    probably a panorama sweep, or a same-framing safety burst?
+
+    Both look identical by exposure alone -- that's *why* scan_folder
+    left the whole group untouched in the first place (see
+    MIN_BRACKET_SPREAD_RATIO). The signal that tells them apart is scene
+    content, not brightness: a panorama's composition drifts steadily as
+    the camera pans, so its frames' content_hash values spread apart from
+    each other; a safety burst holds the same framing throughout, so its
+    content_hash values stay close together across the whole group, not
+    just between neighbors.
+
+    Returns (classification, max_pairwise_hamming_distance), where
+    classification is "panorama_likely" if the largest hamming distance
+    between ANY two frames in the group exceeds threshold, else
+    "burst_likely". Needs at least 2 frames; returns ("unknown", 0)
+    otherwise. content_hash is 0 for a frame that failed to decode (see
+    Frame's docstring) -- same as flag_content_hash_mismatch, this does
+    not special-case that: a 0 is compared like any other hash value,
+    since a frame that failed to read has no better signal to fall back
+    on anyway.
+
+    This reuses the one signal already built for flag_content_hash_mismatch
+    rather than inventing a second scheme -- the difference here is that a
+    *whole-group* max is taken (every pair, not just neighbors), since a
+    pano's first and last frame are the pair most likely to differ, and
+    they are rarely neighbors.
+
+    threshold has not been verified against real shoots yet -- see
+    PANORAMA_CONTENT_HASH_THRESHOLD's docstring. Until it has, treat this
+    as something to check against known examples, not something to trust
+    for an automatic decision."""
+    if len(frames) < 2:
+        return "unknown", 0
+    max_dist = max(
+        hamming_distance(a.content_hash, b.content_hash)
+        for i, a in enumerate(frames) for b in frames[i + 1:]
+    )
+    classification = "panorama_likely" if max_dist > threshold else "burst_likely"
+    return classification, max_dist
 
 
 def score_frame(path: Path, focal_length_mm: Optional[float] = None):
@@ -862,7 +936,11 @@ def scan_folder(
             # "best" one, unless tiebreak_close_groups opted into that.
             for fr in g:
                 fr.action = "keep"
-            excluded_bursts.append(ExcludedBurst(frames=g, spread_ratio=spread_ratio))
+            classification, max_dist = classify_close_exposure_group(g)
+            excluded_bursts.append(ExcludedBurst(
+                frames=g, spread_ratio=spread_ratio,
+                classification=classification, max_content_hash_distance=max_dist,
+            ))
             continue
 
         set_idx += 1
@@ -1250,6 +1328,8 @@ def build_report(result: ScanResult) -> None:
         for burst in result.excluded_bursts:
             decisions["excluded_bursts"].append({
                 "spread_ratio": round(burst.spread_ratio, 2),
+                "classification": burst.classification,
+                "max_content_hash_distance": burst.max_content_hash_distance,
                 "frames": [
                     {"path": str(fr.path.name), "mean_brightness": round(fr.mean_brightness, 1)}
                     for fr in burst.frames
@@ -1263,13 +1343,24 @@ def build_report(result: ScanResult) -> None:
                   <div class="label" style="color:#999">left alone</div>
                   <div class="meta">{fr.path.name}<br>brightness {fr.mean_brightness:.0f}</div>
                 </div>"""
+            classification_label = {
+                "panorama_likely": '<b style="color:#64b5f6">looks like a panorama</b> \u2014 scene content '
+                                    'drifts across the set',
+                "burst_likely": '<b style="color:#c9a227">looks like a same-framing burst</b> \u2014 scene '
+                                'content stays similar across the set',
+                "unknown": '<b>could not classify</b> (not enough readable frames)',
+            }[burst.classification]
             burst_blocks.append(f"""
             <div class="bracket-set">
               <h3>{len(burst.frames)} frames shot close together, exposure barely varies
                 ({burst.spread_ratio:.2f}&times; spread)</h3>
               <div class="excluded-note">Grouped by timing, but this isn\u2019t an exposure bracket \u2014
                 probably a panorama sweep or a locked-exposure burst. Nothing here was touched; if any
-                of these really are redundant takes, cull them yourself.</div>
+                of these really are redundant takes, cull them yourself.<br>
+                {classification_label} (max scene-content difference in this group:
+                {burst.max_content_hash_distance}/64 bits). This classification is
+                <b>not yet verified</b> against real shoots -- check it against a folder you already
+                know the answer for before trusting it.</div>
               <div class="frames">{thumbs_html}</div>
             </div>""")
         excluded_html = "".join(burst_blocks)
@@ -1339,7 +1430,7 @@ h1 {{ font-size: 1.4em; }}
   {result.n_move} frame(s) proposed for the holding folder (~{human_size(result.move_bytes)}) &middot;
   {len(singles)} single (non-bracket) file(s) left untouched
   {f" &middot; <b>{n_hard} set(s) flagged for manual HDR merge</b>" if n_hard else ""}
-  {f" &middot; <b>{n_excluded} time-clustered group(s) left alone (likely panorama/burst)</b>" if n_excluded else ""}
+  {f" &middot; <b>{n_excluded} time-clustered group(s) left alone ({result.n_panorama_likely} likely panorama, {result.n_burst_likely} likely burst)</b>" if n_excluded else ""}
   {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken — verify these</b>" if result.n_close_exposure else ""}
   <br><br>
   Nothing has been moved yet. Review below -- uncheck a pick you disagree with, or check a

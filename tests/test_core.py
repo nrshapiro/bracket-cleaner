@@ -1182,3 +1182,114 @@ def test_write_index_resolves_an_unresolved_junction_like_root(tmp_path):
     index_path = core.write_index(junction, results)
     assert index_path == junction.resolve() / core.INDEX_HTML_NAME
     assert index_path.exists()
+
+
+def test_classify_close_exposure_group_flat_hashes_is_burst_likely():
+    # Same framing held the whole time (a safety burst/double-press) --
+    # every frame's content_hash is identical, so the max pairwise
+    # distance is 0, well under the threshold.
+    frames = [
+        make_frame(Path(f"f{i}.raf"), mtime=float(i), brightness=70.0, content_hash=0x0F0F0F0F0F0F0F0F)
+        for i in range(4)
+    ]
+    classification, max_dist = core.classify_close_exposure_group(frames)
+    assert classification == "burst_likely"
+    assert max_dist == 0
+
+
+def test_classify_close_exposure_group_drifting_hashes_is_panorama_likely():
+    # Composition drifts steadily as the camera pans -- each frame's
+    # content_hash differs more from the first frame's than the last,
+    # with the first/last pair (not neighbors) the most different of all.
+    # Real Elk Lake-style case: exposure barely varies (see
+    # test_panorama_burst_spread_falls_under_min_ratio), but scene content
+    # does not hold still the way a real burst's does.
+    hashes = [0x0000000000000000, 0x00000000000000FF, 0x000000000000FFFF, 0x0000000000FFFFFF]
+    frames = [
+        make_frame(Path(f"f{i}.raf"), mtime=float(i), brightness=70.0, content_hash=h)
+        for i, h in enumerate(hashes)
+    ]
+    classification, max_dist = core.classify_close_exposure_group(frames)
+    assert classification == "panorama_likely"
+    assert max_dist == core.hamming_distance(hashes[0], hashes[-1])
+
+
+def test_classify_close_exposure_group_respects_custom_threshold():
+    frames = [
+        make_frame(Path("f0.raf"), 0, brightness=70.0, content_hash=0x0),
+        make_frame(Path("f1.raf"), 1, brightness=70.0, content_hash=0xFF),  # 8 bits different
+    ]
+    assert core.classify_close_exposure_group(frames, threshold=20)[0] == "burst_likely"
+    assert core.classify_close_exposure_group(frames, threshold=4)[0] == "panorama_likely"
+
+
+def test_classify_close_exposure_group_returns_unknown_for_fewer_than_two_frames():
+    frames = [make_frame(Path("f0.raf"), 0, brightness=70.0, content_hash=0x0)]
+    assert core.classify_close_exposure_group(frames) == ("unknown", 0)
+    assert core.classify_close_exposure_group([]) == ("unknown", 0)
+
+
+def test_scan_folder_classifies_excluded_panorama_burst(tmp_path, monkeypatch):
+    """Extends test_scan_folder_excludes_panorama_burst_from_bracket_sets:
+    same Elk Lake-shaped exposure data, but now with content_hash values
+    that drift across the set like a real pano sweep -- the excluded
+    group must come back labeled panorama_likely, not just "excluded"."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["XT1A9508.RAF", "XT1A9509.RAF", "XT1A9510.RAF"]
+    mtimes = [1474852356.0, 1474852360.0, 1474852362.0]
+    brightnesses = [66.9, 72.1, 72.5]
+    # 0, 12, 28 bits set -- max pairwise distance (first vs. last) is 28,
+    # comfortably over the default 20-bit threshold.
+    hashes = [0x0000000000000000, 0x0000000000000FFF, 0x000000000FFFFFFF]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b, content_hash=h)
+        for n, t, b, h in zip(names, mtimes, brightnesses, hashes)
+    }
+
+    def fake_score_frame(path, focal_length_mm=None):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert len(result.excluded_bursts) == 1
+    burst = result.excluded_bursts[0]
+    assert burst.classification == "panorama_likely"
+    assert burst.max_content_hash_distance == core.hamming_distance(hashes[0], hashes[-1])
+    assert result.n_panorama_likely == 1
+    assert result.n_burst_likely == 0
+    # Still informational only -- nothing here was moved.
+    assert all(fr.action == "keep" for fr in burst.frames)
+    assert result.n_move == 0
+
+
+def test_scan_folder_classifies_excluded_burst_as_burst_likely(tmp_path, monkeypatch):
+    """Same shape, but content_hash holds steady (a real safety burst,
+    not a pano) -- must come back burst_likely."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    names = ["XT1A9508.RAF", "XT1A9509.RAF", "XT1A9510.RAF"]
+    mtimes = [1474852356.0, 1474852360.0, 1474852362.0]
+    brightnesses = [66.9, 72.1, 72.5]
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b, content_hash=0x1234)
+        for n, t, b in zip(names, mtimes, brightnesses)
+    }
+
+    def fake_score_frame(path, focal_length_mm=None):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    burst = result.excluded_bursts[0]
+    assert burst.classification == "burst_likely"
+    assert result.n_burst_likely == 1
+    assert result.n_panorama_likely == 0

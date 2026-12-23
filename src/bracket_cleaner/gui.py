@@ -421,8 +421,11 @@ class MainWindow(QMainWindow):
         if n_hard:
             self.log.append(f"{n_hard} set(s) flagged for manual HDR merge -- see the report.")
         if n_excluded:
+            n_pano = sum(r.n_panorama_likely for r in results)
+            n_burst = sum(r.n_burst_likely for r in results)
             self.log.append(
-                f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst) -- see the report."
+                f"{n_excluded} time-clustered group(s) left alone "
+                f"({n_pano} likely panorama, {n_burst} likely burst, unverified) -- see the report."
             )
         if n_close:
             self.log.append(

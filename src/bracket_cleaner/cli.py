@@ -199,7 +199,10 @@ def main(argv=None) -> int:
         print(f"{n_hard} set(s) flagged for manual HDR merge.")
     n_excluded = sum(len(r.excluded_bursts) for r in scan_results)
     if n_excluded:
-        print(f"{n_excluded} time-clustered group(s) left alone (likely panorama/burst).")
+        n_pano = sum(r.n_panorama_likely for r in scan_results)
+        n_burst = sum(r.n_burst_likely for r in scan_results)
+        print(f"{n_excluded} time-clustered group(s) left alone "
+              f"({n_pano} likely panorama, {n_burst} likely burst, unverified -- check the report).")
     n_close = sum(r.n_close_exposure for r in scan_results)
     if n_close:
         print(f"{n_close} close-exposure set(s) tie-broken -- verify these before applying.")
