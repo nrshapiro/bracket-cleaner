@@ -1612,3 +1612,106 @@ def test_thumbnails_are_not_saved_with_an_image_extension(tmp_path, monkeypatch)
     thumbs = list((tmp_path / core.THUMBS_DIR_NAME).iterdir())
     assert [t.name for t in thumbs] == ["a.thumb"] and not old.exists()
     assert thumbs[0].read_bytes().startswith(b"\xff\xd8")
+
+
+# --- exposure-settings bracket detection ---------------------------------
+
+def shot(i, brightness, stops, mtime=None, f_number=4.0, base=1 / 250):
+    fr = make_frame(Path(f"e{i}.raf"), float(i if mtime is None else mtime), brightness)
+    fr.exposure_time, fr.f_number, fr.iso = base * 2 ** stops, f_number, 200.0
+    return fr
+
+
+def shots(pairs):
+    return [shot(i, b, s) for i, (b, s) in enumerate(pairs)]
+
+
+def test_three_quarter_stop_bracket_is_a_bracket_despite_low_brightness_ratio():
+    frames = shots([(110, 0), (85, -0.75), (138, 0.75)])
+    assert core.brightness_spread_ratio(frames) < core.MIN_BRACKET_SPREAD_RATIO
+    assert core.is_exposure_bracket(frames)
+
+
+def test_auto_exposure_panorama_is_not_a_bracket():
+    # Settings swing two stops; brightness stays level or goes the other way.
+    assert not core.is_exposure_bracket(shots([(118, 0), (124, -1), (116, -2)]))
+    assert not core.is_exposure_bracket(shots([(110, 0), (111, 1), (112, 2)]))
+
+
+def test_same_settings_is_not_a_bracket_even_if_brightness_varies():
+    assert not core.is_exposure_bracket(shots([(40, 0), (110, 0), (150, 0)]))
+
+
+def test_one_third_stop_jitter_is_not_a_bracket():
+    assert not core.is_exposure_bracket(shots([(100, 0), (108, 0.33)]))
+
+
+def test_manual_lens_without_aperture_uses_shutter_and_iso():
+    frames = [shot(i, b, s, f_number=None) for i, (b, s) in enumerate([(70, -1), (105, 0), (150, 1)])]
+    assert core.is_exposure_bracket(frames)
+
+
+def test_missing_exif_falls_back_to_brightness_ratio():
+    close = [make_frame(Path(f"m{i}.raf"), i, b) for i, b in enumerate([85, 110, 138])]
+    wide = [make_frame(Path(f"w{i}.raf"), i, b) for i, b in enumerate([20, 60, 120])]
+    assert not core.is_exposure_bracket(close)
+    assert core.is_exposure_bracket(wide)
+
+
+@pytest.mark.parametrize("order", [(0, -0.75, 0.75), (-0.75, 0, 0.75), (0, -2, 2)])
+def test_back_to_back_brackets_split_one_per_sweep_position(order):
+    frames = [shot(i, 100 * 2 ** (s / 2.2), s) for i, s in enumerate(order * 3)]
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [3, 3, 3]
+
+
+def test_back_to_back_brackets_split_when_light_drifts():
+    pairs = [-1, 0, 1, -0.6, 0.4, 1.4]
+    frames = [shot(i, 100 * 2 ** (s / 2.2), s) for i, s in enumerate(pairs)]
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [3, 3]
+
+
+def test_auto_exposure_panorama_stays_one_group():
+    frames = shots([(118, 0), (124, -1.5), (116, 0), (121, -1.5)])
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [4]
+
+
+def test_scan_folder_uses_exif_and_fills_in_old_cache(tmp_path, monkeypatch):
+    folder = tmp_path / "shoot"
+    names = ["a.raf", "b.raf", "c.raf"]
+    for n in names:
+        touch(folder / n)
+    levels = dict(zip(names, [(85, -0.75), (110, 0), (138, 0.75)]))
+
+    def fake_score(p, focal_length_mm=None):
+        st = p.stat()
+        fr = core.Frame(path=p, mtime=st.st_mtime, size_bytes=st.st_size,
+                        mean_brightness=levels[p.name][0], sharpness=10.0)
+        return fr, core.Image.new("RGB", (8, 8))
+
+    monkeypatch.setattr(core, "score_frame", fake_score)
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {})
+    first = core.scan_folder(folder, gap_seconds=600)
+    assert first.bracket_sets == [] and len(first.excluded_bursts) == 1
+
+    # Rescan from cache: the exposure settings are read and now decide.
+    monkeypatch.setattr(core, "score_frame", lambda *a, **k: pytest.fail("cache miss"))
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {
+        p.name: {"focal_length_mm": None, "exposure_time": 0.004 * 2 ** levels[p.name][1],
+                 "f_number": 4.0, "iso": 200.0} for p in paths})
+    second = core.scan_folder(folder, gap_seconds=600)
+    assert len(second.bracket_sets) == 1 and second.excluded_bursts == []
+    assert not second.bracket_sets[0].close_exposure
+
+
+def test_regrouped_set_never_loses_its_keeper_to_old_picks(tmp_path):
+    frames = [make_frame(Path(f"r{i}.raf"), i, b) for i, b in enumerate([20, 60, 120])]
+    for fr, a in zip(frames, ["move", "move", "keep"]):
+        fr.action = a
+    result = core.ScanResult(folder=tmp_path, bracket_sets=[core.BracketSet(index=1, frames=frames)])
+    # Last time these were part of a six-frame set whose keeper was elsewhere.
+    old = [{"path": f"r{i}.raf", "action": "move"} for i in range(5)] + [{"path": "r5.raf", "action": "keep"}]
+    assert core.carry_forward_overrides(result, {"sets": [{"frames": old}]}) == 0
+    assert [fr.action for fr in frames] == ["move", "move", "keep"]
+    # The same three frames all marked "move" last time was a real choice.
+    core.carry_forward_overrides(result, {"sets": [{"frames": old[:3]}]})
+    assert [fr.action for fr in frames] == ["move", "move", "move"]

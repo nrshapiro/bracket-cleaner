@@ -169,15 +169,18 @@ alongside it — only the other raw frames in that set move to holding.
 ### Panoramas and other same-exposure bursts
 
 Frames shot close together in time aren't always a bracket — a panorama
-sweep (locked exposure, different framing per frame) or a continuous
-burst can land in the same time window. A real exposure bracket is
-defined by its brightness *ramp* (every AEB set in testing spanned at
-least 4x between its darkest and brightest frame); a panorama or
-same-exposure burst has almost no spread.
+sweep or a continuous burst can land in the same time window.
 
-So a time-clustered group only becomes a bracket set if its brightest
-frame is at least `MIN_BRACKET_SPREAD_RATIO` (2.5x by default) brighter
-than its darkest. A group that doesn't clear that bar is left
+A time-clustered group becomes a bracket set when its recorded exposure
+(shutter speed, aperture and ISO, read with exiftool) differs by at least
+0.5 stop **and** the frames given more exposure actually look brighter. The
+second test is what keeps out an auto-exposure panorama, which changes
+settings to hold brightness level. Brackets of 2/3, 3/4 or 1 stop therefore
+qualify, however they were made (auto bracketing or by hand).
+
+Where exposure data can't be read, the older test applies: the brightest
+preview must be at least `MIN_BRACKET_SPREAD_RATIO` (2.5x) brighter
+than its darkest. A group that doesn't pass is left
 completely untouched — nothing in it is ever marked "move" — and shown
 in the report under its own heading ("left alone — likely panorama or
 burst") so you can confirm that's actually what it is. If you want to

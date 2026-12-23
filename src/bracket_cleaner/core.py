@@ -58,6 +58,7 @@ import concurrent.futures
 import csv
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -125,6 +126,17 @@ HDR_RATIO_THRESH = 0.5
 # left untouched instead of having a "best" frame picked from it -- see
 # ExcludedBurst.
 MIN_BRACKET_SPREAD_RATIO = 2.5
+# When EXIF exposure settings are readable for every frame in a group, they
+# decide instead of the ratio above: the settings must differ by at least
+# MIN_EXPOSURE_SPREAD_STOPS and the preview brightness must move with them
+# (an auto-exposure panorama changes settings to keep brightness level).
+# 0.5 lets 2/3, 3/4 and 1 stop brackets through; 1/3 stop jitter stays out.
+MIN_EXPOSURE_SPREAD_STOPS = 0.5
+# Preview brightness must grow by at least 2 ** (spread / this) across the
+# set. A plain gamma 2.2 rendering gives 2.2; 5 allows for flat tone curves
+# and clipped highlights.
+PREVIEW_STOPS_PER_DOUBLING = 5.0
+SAME_EXPOSURE_STOPS = 0.25      # closer than this = the same exposure setting
 
 # Neil's own camera/body prefix codes, verbatim from his nrs_photoutils
 # library's PREFIXES constant (used there, case-sensitively, exactly
@@ -210,6 +222,9 @@ class Frame:
     reason: str = ""
     orientation: str = "landscape"   # "landscape" or "portrait" -- see score_frame
     focal_length_mm: Optional[float] = None   # see read_focal_length_mm; None if unreadable
+    exposure_time: Optional[float] = None     # seconds, from EXIF
+    f_number: Optional[float] = None          # None/0 with a manual lens
+    iso: Optional[float] = None
     content_hash: int = 0          # see content_hash_of -- 0 before scoring
 
 
@@ -509,9 +524,10 @@ def _find_exiftool() -> Optional[str]:
     return shutil.which("exiftool")
 
 
-def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
-    """Read EXIF FocalLength (standard tag 0x920A, ExifIFD) for many files
-    in a single exiftool call, keyed by filename. Deliberately NOT
+def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
+    """Read EXIF FocalLength and the exposure settings (ExposureTime,
+    FNumber, ISO) for many files in a single exiftool call, keyed by
+    filename; a missing or unreadable value is None. Deliberately NOT
     rawpy's raw.other.focal_length, which triggers LibRaw's full raw-sensor
     unpack (self.p.unpack()) just to expose that one field, a genuinely
     expensive extra step beyond the embedded-thumbnail read score_frame
@@ -532,7 +548,7 @@ def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
     Returns {} (so every .get() comes back None) if exiftool isn't found
     or the call fails for any reason -- this must never raise, since
     focal-length grouping is a best-effort signal, not a requirement."""
-    result: dict[str, Optional[float]] = {}
+    result: dict[str, dict] = {}
     if not paths:
         return result
     exe = _find_exiftool()
@@ -547,7 +563,8 @@ def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
                 argfile.write(str(p) + "\n")
             argfile_path = argfile.name
         proc = subprocess.run(
-            [exe, "-j", "-n", "-FocalLength", "-@", argfile_path],
+            [exe, "-j", "-n", "-FocalLength", "-ExposureTime", "-FNumber", "-ISO",
+             "-@", argfile_path],
             capture_output=True, text=True, timeout=120,
         )
         entries = json.loads(proc.stdout) if proc.stdout.strip() else []
@@ -555,8 +572,12 @@ def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
             src = entry.get("SourceFile")
             if not src:
                 continue
-            fl = entry.get("FocalLength")
-            result[Path(src).name] = float(fl) if isinstance(fl, (int, float)) else None
+            values = {}
+            for key, tag in (("focal_length_mm", "FocalLength"), ("exposure_time", "ExposureTime"),
+                             ("f_number", "FNumber"), ("iso", "ISO")):
+                v = entry.get(tag)
+                values[key] = float(v) if isinstance(v, (int, float)) else None
+            result[Path(src).name] = values
     except Exception:
         return {}
     finally:
@@ -566,6 +587,11 @@ def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
             except OSError:
                 pass
     return result
+
+
+def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
+    """FocalLength only, from read_exif_batch."""
+    return {name: v["focal_length_mm"] for name, v in read_exif_batch(paths).items()}
 
 
 def read_focal_length_mm(path: Path) -> Optional[float]:
@@ -706,9 +732,71 @@ def camera_tag(path: Path) -> str:
     return f"{code.lower()}{path.suffix.lower()}"
 
 
+def exposure_stops(frames) -> Optional[list]:
+    """Each frame's exposure setting in stops (higher = brighter picture),
+    from shutter, aperture and ISO. None if any frame lacks shutter or ISO,
+    or only some frames have an aperture. With no aperture on any frame
+    (manual lens) it is treated as unchanged."""
+    apertures = [fr.f_number or 0 for fr in frames]
+    if any(apertures) and not all(apertures):
+        return None
+    values = []
+    for fr, n in zip(frames, apertures):
+        if not fr.exposure_time or not fr.iso or fr.exposure_time <= 0 or fr.iso <= 0:
+            return None
+        values.append(math.log2(fr.exposure_time * fr.iso / 100 / ((n or 1) ** 2)))
+    return values
+
+
+def brightness_spread_ratio(frames) -> float:
+    brightest = max(fr.mean_brightness for fr in frames)
+    darkest = min(fr.mean_brightness for fr in frames)
+    return brightest / darkest if darkest > 0 else float("inf")
+
+
+def is_exposure_bracket(frames) -> bool:
+    """Whether a group of frames is an exposure bracket. Uses the EXIF
+    exposure settings when every frame has them (see
+    MIN_EXPOSURE_SPREAD_STOPS), else the preview brightness ratio alone."""
+    stops = exposure_stops(frames)
+    if stops is None:
+        return brightness_spread_ratio(frames) >= MIN_BRACKET_SPREAD_RATIO
+    spread = max(stops) - min(stops)
+    if spread < MIN_EXPOSURE_SPREAD_STOPS:
+        return False
+    # No frame given clearly more exposure may come out darker.
+    for a, ea in zip(frames, stops):
+        for b, eb in zip(frames, stops):
+            if ea - eb > SAME_EXPOSURE_STOPS and a.mean_brightness < b.mean_brightness - 1.0:
+                return False
+    most = frames[stops.index(max(stops))].mean_brightness
+    least = frames[stops.index(min(stops))].mean_brightness
+    return most >= least * 2 ** (spread / PREVIEW_STOPS_PER_DOUBLING)
+
+
+def _new_bracket_starts(current: list, fr) -> Optional[bool]:
+    """Whether fr begins another bracket after the frames in current, judged
+    from exposure settings. None if EXIF can't say (the caller then falls
+    back to the brightness drop)."""
+    stops = exposure_stops(current + [fr])
+    if stops is None:
+        return None
+    if len(current) < 2 or not is_exposure_bracket(current):
+        return False
+    *seen, new = stops
+    # A bracket never repeats a setting.
+    if any(abs(new - v) <= SAME_EXPOSURE_STOPS for v in seen):
+        return True
+    # Light drifting between sweep positions: jumps from the top of the
+    # range most of the way back down.
+    spread = max(seen) - min(seen)
+    return len(seen) >= 3 and seen[-1] - new >= 0.75 * spread
+
+
 def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):
     """Group raw frames into bracket sets by capture-time proximity, then
-    split further on a sudden brightness drop -- AEB brackets fired back to
+    split where the next bracket starts (see _new_bracket_starts) or, without
+    EXIF exposure data, on a sudden brightness drop -- AEB brackets fired back to
     back with too little pause to separate by timestamp alone still show a
     clear ramp reset (dark end of one bracket to dark start of the next) --
     on a change of camera_tag, so two cameras' frames that happen to
@@ -739,10 +827,12 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
     for run in time_runs:
         sub, cur = [], [run[0]]
         for prev, fr in zip(run, run[1:]):
-            brightness_reset = (
-                prev.mean_brightness > 0
-                and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO
-            )
+            reset = _new_bracket_starts(cur, fr)
+            if reset is None:
+                reset = (
+                    prev.mean_brightness > 0
+                    and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO
+                )
             camera_changed = camera_tag(prev.path) != camera_tag(fr.path)
             orientation_changed = prev.orientation != fr.orientation
             focal_changed = (
@@ -753,7 +843,7 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
                 split_on_content_hash
                 and hamming_distance(prev.content_hash, fr.content_hash) > CONTENT_HASH_SPLIT_THRESHOLD
             )
-            if brightness_reset or camera_changed or orientation_changed or focal_changed or content_changed:
+            if reset or camera_changed or orientation_changed or focal_changed or content_changed:
                 sub.append(cur)
                 cur = []
             cur.append(fr)
@@ -846,13 +936,27 @@ def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
         for fr in s.get("frames", []):
             prev_actions[fr["path"]] = fr.get("action")
 
+    prev_memberships = {
+        frozenset(fr["path"] for fr in s.get("frames", [])) for s in previous.get("sets", [])
+    }
     n_overridden = 0
     for bset in result.bracket_sets:
+        fresh = [fr.action for fr in bset.frames]
+        changed = 0
         for fr in bset.frames:
             prior = prev_actions.get(fr.path.name)
             if prior in ("keep", "move") and prior != fr.action:
                 fr.action = prior
-                n_overridden += 1
+                changed += 1
+        # If the frames are grouped differently than last time, old picks can
+        # leave a set with nothing kept. Use the fresh picks then. (All "move"
+        # on the same set as before was your own choice, and stays.)
+        if (all(fr.action == "move" for fr in bset.frames)
+                and frozenset(fr.path.name for fr in bset.frames) not in prev_memberships):
+            for fr, action in zip(bset.frames, fresh):
+                fr.action = action
+            changed = 0
+        n_overridden += changed
     return n_overridden
 
 
@@ -932,6 +1036,13 @@ def discover_cleanup_folders(
         if has_artifacts(p):
             found.append(p)
     return sorted(found)
+
+
+def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
+    if exif:
+        fr.exposure_time = exif["exposure_time"]
+        fr.f_number = exif["f_number"]
+        fr.iso = exif["iso"]
 
 
 def scan_folder(
@@ -1022,7 +1133,10 @@ def scan_folder(
     stats = {p: p.stat() for p in raws}
     cache_hits = {p: _cache_hit(p, stats[p]) for p in raws}
     cache_miss_paths = [p for p in raws if cache_hits[p] is None]
-    focal_map = read_focal_lengths_batch(cache_miss_paths)
+    # Cache entries from before 1.7.0 have no exposure settings: read those too.
+    exif_map = read_exif_batch(
+        [p for p in raws if cache_hits[p] is None or cache_hits[p].get("exposure_time") is None]
+    )
 
     def _score_one(p: Path):
         thumb_name = f"{p.stem}{THUMB_EXT}"
@@ -1039,16 +1153,22 @@ def scan_folder(
                 orientation=cached.get("orientation", "landscape"),
                 focal_length_mm=cached.get("focal_length_mm"),
                 content_hash=cached.get("content_hash", 0),
+                exposure_time=cached.get("exposure_time"),
+                f_number=cached.get("f_number"),
+                iso=cached.get("iso"),
             )
+            _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
             return fr
-        scored_result = score_frame(p, focal_length_mm=focal_map.get(p.name))
+        exif = exif_map.get(p.name)
+        scored_result = score_frame(p, focal_length_mm=(exif or {}).get("focal_length_mm"))
         if isinstance(scored_result, tuple):
             fr, small_img = scored_result
             small_img.save(thumb_path, format="JPEG", quality=85)
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
         else:
             fr = scored_result
+        _set_exposure(fr, exif)
         return fr
 
     max_workers = min(8, os.cpu_count() or 4)
@@ -1066,10 +1186,9 @@ def scan_folder(
             continue
 
         brightest_val = max(fr.mean_brightness for fr in g)
-        darkest_val = min(fr.mean_brightness for fr in g)
-        spread_ratio = brightest_val / darkest_val if darkest_val > 0 else float("inf")
+        spread_ratio = brightness_spread_ratio(g)
 
-        is_close_exposure = spread_ratio < MIN_BRACKET_SPREAD_RATIO
+        is_close_exposure = not is_exposure_bracket(g)
         if is_close_exposure and not tiebreak_close_groups:
             # Time-clustered, but exposure barely varies -- not a
             # confident AEB bracket (a panorama sweep or same-exposure
@@ -1598,6 +1717,9 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "sharpness": round(fr.sharpness, 1),
             "orientation": fr.orientation,
             "focal_length_mm": fr.focal_length_mm,
+            "exposure_time": fr.exposure_time,
+            "f_number": fr.f_number,
+            "iso": fr.iso,
             "content_hash": fr.content_hash,
         }
         for fr in all_scored_frames
