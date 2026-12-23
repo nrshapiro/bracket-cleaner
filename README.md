@@ -33,6 +33,27 @@ your PC" SmartScreen warning the first time — this is a well-known false
 positive for unsigned PyInstaller apps like this one. Click **More info**,
 then **Run anyway**.
 
+### Archive folders (optional)
+
+To get culls out of the photo tree altogether, list one line per drive:
+
+    E:\Photos = E:\PhotosArchive
+    F:\Photos = F:\PhotosArchive
+
+A frame culled from `E:\Photos\2016\Elk Lake` moves to
+`E:\PhotosArchive\2016\Elk Lake`. Junctions are followed to the real
+folder first, so scanning through a junctioned tree gives the same result.
+Anything not under a listed photo folder still goes to the holding folder
+inside its shoot. An existing archived file is never overwritten.
+
+The desktop app has a box for this list and remembers it. The command line
+uses the saved list too, unless you pass `--archive-root "PHOTOS=ARCHIVE"`
+(repeatable) or `--no-archive`.
+
+Moving files does not remove them from a Lightroom Classic catalog. They
+show as missing until you remove them there (Library > Find All Missing
+Photos).
+
 ### How it works
 
 1. **Scan.** Point it at a folder and click **Scan (build report)**.

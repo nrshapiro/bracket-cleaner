@@ -389,7 +389,74 @@ def _skip_walk_dir(name: str, holding_name: str) -> bool:
     return lname.startswith("_bracket") or lname == holding_name.lower() or name.startswith(".")
 
 
-def discover_shoot_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
+def default_archive_root(photo_root: Path) -> Path:
+    """E:\\Photos -> E:\\PhotosArchive: a sibling, so the two sort together
+    and the archive stays outside the photo tree."""
+    if not photo_root.name:
+        raise ValueError(f"{photo_root}: a whole drive has no name to add \"Archive\" to -- "
+                         "give the archive folder explicitly (photo folder = archive folder)")
+    return photo_root.with_name(photo_root.name + "Archive")
+
+
+def parse_archive_pairs(lines) -> list:
+    """Turn "photo folder = archive folder" lines into validated
+    (photo_root, archive_root) pairs, both resolved (junctions followed).
+    A line with no "=" gets the default sibling name. Blank lines are
+    ignored. Raises ValueError for anything that could put culled files
+    back inside a photo tree."""
+    pairs = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        photo_text, sep, archive_text = line.partition("=")
+        photo_text = photo_text.strip().strip('"')
+        archive_text = archive_text.strip().strip('"')
+        if not photo_text or (sep and not archive_text):
+            raise ValueError(f"Not a \"photo folder = archive folder\" line: {line}")
+        photo = Path(photo_text)
+        if not photo.is_absolute() or (archive_text and not Path(archive_text).is_absolute()):
+            raise ValueError(f"Use full paths, including the drive: {line}")
+        photo = photo.resolve()
+        archive = Path(archive_text).resolve() if archive_text else default_archive_root(photo)
+        pairs.append((photo, archive))
+
+    photos = [p for p, _ in pairs]
+    if len(set(photos)) != len(photos):
+        raise ValueError("The same photo folder is listed twice.")
+    for _, archive in pairs:
+        for photo in photos:
+            if archive == photo or photo in archive.parents:
+                raise ValueError(f"Archive folder {archive} is inside photo folder {photo}.")
+    return pairs
+
+
+def holding_dir_for(folder: Path, holding_name: str = DEFAULT_HOLDING_FOLDER, archive_pairs=()) -> Path:
+    """Where culled files from this shoot folder go. Under a configured
+    photo root: the same relative path under that root's archive folder
+    (the most specific photo root wins). Otherwise: the holding subfolder
+    inside the shoot folder. The folder is resolved first, so reaching it
+    through a junction gives the same answer as its real path."""
+    real = folder.resolve()
+    for photo, archive in sorted(archive_pairs, key=lambda pair: len(pair[0].parts), reverse=True):
+        if real == photo or photo in real.parents:
+            return archive / real.relative_to(photo)
+    return folder / holding_name
+
+
+def _prune_walk(dirpath: str, dirnames: list, holding_name: str, archive_pairs=()) -> None:
+    """Drop, in place, the subfolders os.walk should not descend into."""
+    archives = {archive for _, archive in archive_pairs}
+    dirnames[:] = [
+        d for d in dirnames
+        if not _skip_walk_dir(d, holding_name)
+        and not (archives and (Path(dirpath) / d).resolve() in archives)
+    ]
+
+
+def discover_shoot_folders(
+    root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER, archive_pairs=()
+) -> list:
     """Folders to treat as independent shoots: root itself, plus every
     subfolder (recurse=True) that directly contains at least one RAW file.
     The holding folder (by its actual configured name) and any thumbs
@@ -401,7 +468,7 @@ def discover_shoot_folders(root: Path, recurse: bool, holding_name: str = DEFAUL
 
     folders = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
+        _prune_walk(dirpath, dirnames, holding_name, archive_pairs)
         p = Path(dirpath)
         if any(Path(name).suffix.lower() in RAW_EXTS for name in filenames):
             folders.append(p)
@@ -820,7 +887,9 @@ def cleanup_folder(folder: Path) -> list:
     return removed
 
 
-def discover_cleanup_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
+def discover_cleanup_folders(
+    root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER, archive_pairs=()
+) -> list:
     """Folders under root that actually hold bracket-cleaner artifacts
     (a report, a decisions file, or a thumbs dir) worth cleaning up."""
     root = root.resolve()
@@ -836,7 +905,7 @@ def discover_cleanup_folders(root: Path, recurse: bool, holding_name: str = DEFA
         return [root] if has_artifacts(root) else []
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
+        _prune_walk(dirpath, dirnames, holding_name, archive_pairs)
         p = Path(dirpath)
         if has_artifacts(p):
             found.append(p)
@@ -1641,12 +1710,23 @@ def _move_frame_to_holding(
     if not src.exists():
         result.errors.append((src, "missing, skipped"))
         return
-    holding.mkdir(exist_ok=True)
     targets = [src]
     for ext in SIDECAR_EXTS:
         sidecar = src.with_suffix(ext)
         if sidecar.exists():
             targets.append(sidecar)
+    try:
+        holding.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        result.errors.append((src, f"cannot create {holding}: {e}"))
+        return
+    # Never overwrite something already archived under the same name, and
+    # never split a frame from its sidecars: any clash skips them all.
+    clashes = [t for t in targets if (holding / t.name).exists()]
+    if clashes:
+        for t in clashes:
+            result.errors.append((t, f"{holding / t.name} already exists -- nothing moved"))
+        return
     for t in targets:
         dest = holding / t.name
         try:
@@ -1663,6 +1743,7 @@ def apply_folder(
     folder: Path,
     holding_name: str = DEFAULT_HOLDING_FOLDER,
     progress_cb: ProgressCB = None,
+    archive_pairs=(),
 ) -> Optional[ApplyResult]:
     """Apply one folder's _bracket_decisions.json. Returns None if that
     folder has no decisions file (nothing to apply there)."""
@@ -1671,7 +1752,7 @@ def apply_folder(
         return None
 
     decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
-    holding = folder / holding_name
+    holding = holding_dir_for(folder, holding_name, archive_pairs)
     result = ApplyResult(folder=folder)
 
     if decisions.get("skip_folder"):
@@ -1681,6 +1762,9 @@ def apply_folder(
         if progress_cb:
             progress_cb(f"{folder}: skipped (marked \"don't process this folder\")")
         return result
+
+    if archive_pairs and holding == folder / holding_name and progress_cb:
+        progress_cb(f"{folder}: not under any listed photo folder -- using {holding_name} inside it")
 
     for bset in decisions["sets"]:
         for fr in bset["frames"]:
@@ -1705,7 +1789,9 @@ def apply_folder(
     return result
 
 
-def discover_decision_folders(root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER) -> list:
+def discover_decision_folders(
+    root: Path, recurse: bool, holding_name: str = DEFAULT_HOLDING_FOLDER, archive_pairs=()
+) -> list:
     """Folders under root that have a _bracket_decisions.json waiting to
     be applied."""
     root = root.resolve()
@@ -1713,7 +1799,7 @@ def discover_decision_folders(root: Path, recurse: bool, holding_name: str = DEF
         return [root] if (root / DECISIONS_JSON_NAME).exists() else []
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not _skip_walk_dir(d, holding_name)]
+        _prune_walk(dirpath, dirnames, holding_name, archive_pairs)
         if DECISIONS_JSON_NAME in filenames:
             found.append(Path(dirpath))
     return sorted(found)

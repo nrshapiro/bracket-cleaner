@@ -13,7 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import __version__, core, server as review_server
+from . import __version__, config, core, server as review_server
 
 
 def main(argv=None) -> int:
@@ -50,6 +50,16 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--holding-folder", default=core.DEFAULT_HOLDING_FOLDER,
         help=f"Name of the holding folder, created inside each scanned folder (default {core.DEFAULT_HOLDING_FOLDER})",
+    )
+    ap.add_argument(
+        "--archive-root", action="append", metavar="PHOTOS=ARCHIVE",
+        help="Move culls from under PHOTOS to the same relative path under ARCHIVE, instead of a "
+             "holding folder inside each shoot. Repeat once per drive. Without \"=ARCHIVE\" the "
+             "archive is PHOTOS plus \"Archive\". Default: the list saved by the desktop app",
+    )
+    ap.add_argument(
+        "--no-archive", action="store_true",
+        help="Ignore the saved archive list and use the holding folder inside each shoot",
     )
     ap.add_argument(
         "--serve", action="store_true",
@@ -96,8 +106,17 @@ def main(argv=None) -> int:
         print(f"Not a folder: {folder}", file=sys.stderr)
         return 1
 
+    try:
+        lines = [] if args.no_archive else (args.archive_root or config.load_config().get("archive_pairs", []))
+        pairs = core.parse_archive_pairs(lines)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    for photo, archive in pairs:
+        print(f"Archive: {photo} -> {archive}")
+
     if args.cleanup:
-        cleanup_folders = core.discover_cleanup_folders(folder, args.recurse, args.holding_folder)
+        cleanup_folders = core.discover_cleanup_folders(folder, args.recurse, args.holding_folder, pairs)
         index_path = folder / core.INDEX_HTML_NAME
         has_index = args.recurse and index_path.exists()
         if not cleanup_folders and not has_index:
@@ -135,7 +154,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.apply:
-        decision_folders = core.discover_decision_folders(folder, args.recurse, args.holding_folder)
+        decision_folders = core.discover_decision_folders(folder, args.recurse, args.holding_folder, pairs)
         if not decision_folders:
             scope = "folder or its subfolders" if args.recurse else "folder"
             print(f"No {core.DECISIONS_JSON_NAME} found in that {scope} -- scan first (without --apply).",
@@ -144,7 +163,7 @@ def main(argv=None) -> int:
 
         apply_results = []
         for f in decision_folders:
-            r = core.apply_folder(f, args.holding_folder, progress_cb=print)
+            r = core.apply_folder(f, args.holding_folder, progress_cb=print, archive_pairs=pairs)
             if r is not None:
                 apply_results.append(r)
 
@@ -165,7 +184,7 @@ def main(argv=None) -> int:
             print(f"Log saved to: {log_path}")
         return 0
 
-    shoot_folders = core.discover_shoot_folders(folder, args.recurse, args.holding_folder)
+    shoot_folders = core.discover_shoot_folders(folder, args.recurse, args.holding_folder, pairs)
     scan_results = []
     skipped_scan_count = 0
     for f in shoot_folders:

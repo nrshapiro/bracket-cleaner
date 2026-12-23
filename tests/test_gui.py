@@ -130,3 +130,17 @@ def test_open_report_falls_back_gracefully_on_a_genuine_path_mismatch(window, tm
 
     if window._server is not None:
         window._server.shutdown()
+
+
+def test_archive_list_is_parsed_and_passed_on(window, tmp_path):
+    window.archive_edit.setPlainText(str(tmp_path / "Photos"))
+    assert window._archive_pairs() == [((tmp_path / "Photos").resolve(), tmp_path.resolve() / "PhotosArchive")]
+
+
+def test_bad_archive_line_stops_before_anything_runs(window, tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    window.source_edit.setText(str(tmp_path))
+    window.archive_edit.setPlainText("not a full path")
+    window.start_scan()
+    assert warnings and window.scan_btn.isEnabled()

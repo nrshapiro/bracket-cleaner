@@ -20,7 +20,7 @@ from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -46,8 +46,9 @@ class ScanWorker(QObject):
                  holding_folder: str = core.DEFAULT_HOLDING_FOLDER,
                  tiebreak_close_groups: bool = False,
                  split_on_content_hash: bool = False,
-                 flag_content_hash_mismatch: bool = False):
+                 flag_content_hash_mismatch: bool = False, archive_pairs=()):
         super().__init__()
+        self.archive_pairs = archive_pairs
         self.folder = folder
         self.recurse = recurse
         self.gap = gap
@@ -59,7 +60,8 @@ class ScanWorker(QObject):
 
     def run(self):
         try:
-            shoot_folders = core.discover_shoot_folders(self.folder, self.recurse, self.holding_folder)
+            shoot_folders = core.discover_shoot_folders(
+                self.folder, self.recurse, self.holding_folder, self.archive_pairs)
             if not shoot_folders:
                 self.progress.emit("No RAW capture files found.")
                 self.finished.emit([], None, 0)
@@ -88,15 +90,17 @@ class CleanupWorker(QObject):
     finished = pyqtSignal(int, int)   # folders cleaned, items removed
     failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, recurse: bool, holding_folder: str = core.DEFAULT_HOLDING_FOLDER):
+    def __init__(self, folder: Path, recurse: bool, holding_folder: str = core.DEFAULT_HOLDING_FOLDER, archive_pairs=()):
         super().__init__()
+        self.archive_pairs = archive_pairs
         self.folder = folder
         self.recurse = recurse
         self.holding_folder = holding_folder
 
     def run(self):
         try:
-            cleanup_folders = core.discover_cleanup_folders(self.folder, self.recurse, self.holding_folder)
+            cleanup_folders = core.discover_cleanup_folders(
+                self.folder, self.recurse, self.holding_folder, self.archive_pairs)
             index_path = self.folder / core.INDEX_HTML_NAME
             has_index = self.recurse and index_path.exists()
             if not cleanup_folders and not has_index:
@@ -123,22 +127,25 @@ class ApplyWorker(QObject):
     finished = pyqtSignal(list, object)   # list[core.ApplyResult], log_path or None
     failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, recurse: bool, holding_folder: str):
+    def __init__(self, folder: Path, recurse: bool, holding_folder: str, archive_pairs=()):
         super().__init__()
+        self.archive_pairs = archive_pairs
         self.folder = folder
         self.recurse = recurse
         self.holding_folder = holding_folder
 
     def run(self):
         try:
-            decision_folders = core.discover_decision_folders(self.folder, self.recurse, self.holding_folder)
+            decision_folders = core.discover_decision_folders(
+                self.folder, self.recurse, self.holding_folder, self.archive_pairs)
             if not decision_folders:
                 self.progress.emit("Nothing to apply -- scan first.")
                 self.finished.emit([], None)
                 return
             results = []
             for f in decision_folders:
-                r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit)
+                r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit,
+                                      archive_pairs=self.archive_pairs)
                 if r is not None:
                     results.append(r)
             log_path = core.write_apply_log_csv(self.folder, results)
@@ -152,7 +159,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Bracket Cleaner v{__version__}")
         self.setWindowIcon(_app_icon())
-        self.resize(680, 560)
+        self.resize(680, 680)
 
         title_row = QHBoxLayout()
         title_label = QLabel("Bracket Cleaner")
@@ -236,6 +243,21 @@ class MainWindow(QMainWindow):
         settings_row.addWidget(self.holding_edit)
         settings_row.addStretch()
 
+        archive_label = QLabel("Archive folders (one per line: photo folder = archive folder):")
+        self.archive_edit = QPlainTextEdit("\n".join(last.get("archive_pairs", [])))
+        self.archive_edit.setPlaceholderText("E:\\Photos = E:\\PhotosArchive")
+        self.archive_edit.setFixedHeight(80)
+        self.archive_edit.setToolTip(
+            "Culls from under a listed photo folder move to the same relative path under its archive "
+            "folder. Anything not listed goes to the holding folder inside each shoot."
+        )
+        add_archive_btn = QPushButton("Add photo folder...")
+        add_archive_btn.clicked.connect(self.add_archive_pair)
+        archive_header = QHBoxLayout()
+        archive_header.addWidget(archive_label)
+        archive_header.addStretch()
+        archive_header.addWidget(add_archive_btn)
+
         self.scan_btn = QPushButton("Scan (build report)")
         self.scan_btn.clicked.connect(self.start_scan)
         self.open_report_btn = QPushButton("Open Report")
@@ -287,6 +309,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.split_content_cb)
         layout.addWidget(self.flag_content_cb)
         layout.addLayout(settings_row)
+        layout.addLayout(archive_header)
+        layout.addWidget(self.archive_edit)
         layout.addLayout(run_row)
         layout.addWidget(self.progress_bar)
         layout.addWidget(QLabel("Log:"))
@@ -335,6 +359,29 @@ class MainWindow(QMainWindow):
         if folder:
             self.source_edit.setText(folder)
 
+    def add_archive_pair(self):
+        chosen = QFileDialog.getExistingDirectory(self, "Choose a photo folder (one per drive)")
+        if not chosen:
+            return
+        photo = Path(chosen)
+        try:
+            line = f"{photo} = {core.default_archive_root(photo)}"
+        except ValueError:
+            line = f"{photo} = "
+        self.archive_edit.appendPlainText(line)
+
+    def _archive_pairs(self):
+        """The parsed archive list, saved as typed; None (after a warning)
+        if a line is wrong, so nothing runs with a half-understood list."""
+        lines = [t for t in self.archive_edit.toPlainText().splitlines() if t.strip()]
+        try:
+            pairs = core.parse_archive_pairs(lines)
+        except ValueError as e:
+            QMessageBox.warning(self, "Bracket Cleaner", str(e))
+            return None
+        config.save_config(archive_pairs=lines)
+        return pairs
+
     def _current_settings(self):
         folder = Path(self.source_edit.text().strip())
         recurse = self.recurse_cb.isChecked()
@@ -373,6 +420,9 @@ class MainWindow(QMainWindow):
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
+        pairs = self._archive_pairs()
+        if pairs is None:
+            return
         self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
         # Resolve here the same way core.py resolves it internally (discover_shoot_folders
         # / scan_folder both call root.resolve()). If `folder` is a junction/symlink, every
@@ -384,7 +434,8 @@ class MainWindow(QMainWindow):
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
+        self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content,
+                                 archive_pairs=pairs)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -484,11 +535,18 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
 
+        pairs = self._archive_pairs()
+        if pairs is None:
+            return
+        where = f"the holding folder (\"{holding}\") inside each shoot"
+        if pairs:
+            listed = "\n".join(f"{p} -> {a}" for p, a in pairs)
+            where = f"these archive folders:\n\n{listed}\n\n(anything not listed goes to {where})\n\n"
+
         reply = QMessageBox.question(
             self, "Apply Moves",
-            "This moves every frame marked \"move\" in the report(s) into the "
-            f"holding folder (\"{holding}\"). Make sure you've reviewed the "
-            "report first. Continue?",
+            "This moves every frame marked \"move\" in the report(s) into "
+            f"{where}. Make sure you've reviewed the report first. Continue?",
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
@@ -498,7 +556,7 @@ class MainWindow(QMainWindow):
         self.apply_btn.setEnabled(False)
 
         self.thread = QThread()
-        self.worker = ApplyWorker(folder, recurse, holding)
+        self.worker = ApplyWorker(folder, recurse, holding, archive_pairs=pairs)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -550,7 +608,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
 
-        cleanup_folders = core.discover_cleanup_folders(folder, recurse, holding)
+        pairs = self._archive_pairs()
+        if pairs is None:
+            return
+        cleanup_folders = core.discover_cleanup_folders(folder, recurse, holding, pairs)
         index_path = folder / core.INDEX_HTML_NAME
         has_index = recurse and index_path.exists()
         if not cleanup_folders and not has_index:
@@ -575,7 +636,7 @@ class MainWindow(QMainWindow):
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = CleanupWorker(folder, recurse, holding)
+        self.worker = CleanupWorker(folder, recurse, holding, archive_pairs=pairs)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)

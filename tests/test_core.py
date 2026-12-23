@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from bracket_cleaner import core
 
@@ -1456,3 +1457,95 @@ def test_scan_folder_treats_bracketed_panorama_positions_as_independent_bracket_
         assert len(bset.frames) == 3
         assert sum(1 for fr in bset.frames if fr.action == "keep") == 1
         assert sum(1 for fr in bset.frames if fr.action == "move") == 2
+
+
+def _bracket_decisions(folder):
+    decisions = {"sets": [{"set": 1, "frames": [
+        {"path": "keep.raf", "action": "keep"},
+        {"path": "move.raf", "action": "move"},
+    ]}]}
+    touch(folder / "keep.raf")
+    touch(folder / "move.raf", b"new")
+    touch(folder / "move.xmp", b"xmp")
+    (folder / core.DECISIONS_JSON_NAME).write_text(json.dumps(decisions), encoding="utf-8")
+
+
+def test_parse_archive_pairs_defaults_to_sibling_archive(tmp_path):
+    photos = tmp_path / "Photos"
+    pairs = core.parse_archive_pairs([str(photos), ""])
+    assert pairs == [(photos.resolve(), photos.resolve().parent / "PhotosArchive")]
+
+
+def test_parse_archive_pairs_rejects_unsafe_lists(tmp_path):
+    photos = tmp_path / "Photos"
+    for lines in (
+        [f"{photos} = {photos / 'Archive'}"],
+        [f"{photos} = {photos}"],
+        [str(photos), str(photos)],
+        ["Photos = Elsewhere"],
+        [f"{photos} = "],
+        [f"{photos} = {tmp_path / 'a'}", f"{tmp_path / 'other'} = {photos / 'x'}"],
+    ):
+        with pytest.raises(ValueError):
+            core.parse_archive_pairs(lines)
+
+
+def test_apply_folder_mirrors_path_under_archive_root_for_its_drive(tmp_path):
+    e_photos, f_photos = tmp_path / "e" / "Photos", tmp_path / "f" / "Photos"
+    pairs = core.parse_archive_pairs([str(e_photos), str(f_photos)])
+    shoot = f_photos / "2016" / "Elk Lake"
+    _bracket_decisions(shoot)
+
+    result = core.apply_folder(shoot, archive_pairs=pairs)
+
+    dest = tmp_path / "f" / "PhotosArchive" / "2016" / "Elk Lake"
+    assert result.moved == 2 and result.holding_dir == dest.resolve()
+    assert (dest / "move.raf").exists() and (dest / "move.xmp").exists()
+    assert (shoot / "keep.raf").exists() and not (shoot / core.DEFAULT_HOLDING_FOLDER).exists()
+
+
+def test_apply_folder_through_a_link_uses_the_real_drive(tmp_path):
+    photos = tmp_path / "e" / "Photos"
+    shoot = photos / "2016" / "shoot"
+    _bracket_decisions(shoot)
+    virtual = tmp_path / "__Photos"
+    try:
+        virtual.symlink_to(photos, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+
+    core.apply_folder(virtual / "2016" / "shoot", archive_pairs=core.parse_archive_pairs([str(photos)]))
+
+    assert (tmp_path / "e" / "PhotosArchive" / "2016" / "shoot" / "move.raf").exists()
+
+
+def test_apply_folder_never_overwrites_an_archived_file(tmp_path):
+    photos = tmp_path / "Photos"
+    shoot = photos / "shoot"
+    _bracket_decisions(shoot)
+    old = touch(tmp_path / "PhotosArchive" / "shoot" / "move.xmp", b"old")
+
+    result = core.apply_folder(shoot, archive_pairs=core.parse_archive_pairs([str(photos)]))
+
+    assert result.moved == 0 and result.errors
+    assert old.read_bytes() == b"old"
+    assert (shoot / "move.raf").exists() and (shoot / "move.xmp").exists()
+
+
+def test_apply_folder_outside_listed_roots_uses_holding_folder(tmp_path):
+    shoot = tmp_path / "elsewhere"
+    _bracket_decisions(shoot)
+
+    core.apply_folder(shoot, archive_pairs=core.parse_archive_pairs([str(tmp_path / "Photos")]))
+
+    assert (shoot / core.DEFAULT_HOLDING_FOLDER / "move.raf").exists()
+
+
+def test_recursive_discovery_skips_archive_roots(tmp_path):
+    touch(tmp_path / "Photos" / "a.raf")
+    touch(tmp_path / "PhotosArchive" / "b.raf")
+    touch(tmp_path / "PhotosArchive" / core.DECISIONS_JSON_NAME, b"{}")
+    pairs = core.parse_archive_pairs([str(tmp_path / "Photos")])
+
+    assert core.discover_shoot_folders(tmp_path, True, archive_pairs=pairs) == [(tmp_path / "Photos").resolve()]
+    assert core.discover_decision_folders(tmp_path, True, archive_pairs=pairs) == []
