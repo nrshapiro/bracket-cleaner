@@ -88,3 +88,17 @@ def test_save_refuses_to_create_a_new_decisions_file(running_server, tmp_path):
         urlopen(req)
     assert exc_info.value.code == 400
     assert not (tmp_path / "no_decisions_here" / "_bracket_decisions.json").exists()
+
+
+def test_thumbnails_are_served_as_jpeg(tmp_path):
+    import urllib.request
+
+    from bracket_cleaner import server
+
+    (tmp_path / "a.thumb").write_bytes(b"\xff\xd8")
+    httpd, port = server.start_server(tmp_path)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/a.thumb") as r:
+            assert r.headers["Content-Type"] == "image/jpeg"
+    finally:
+        httpd.shutdown()

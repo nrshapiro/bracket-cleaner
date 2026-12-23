@@ -724,7 +724,7 @@ def test_scan_folder_short_circuits_on_skip_folder(tmp_path):
 
     thumbs_dir = folder / core.THUMBS_DIR_NAME
     thumbs_dir.mkdir()
-    (thumbs_dir / "f0.jpg").write_bytes(b"placeholder thumb")
+    (thumbs_dir / "f0.thumb").write_bytes(b"placeholder thumb")
 
     result = core.scan_folder(folder, gap_seconds=6.0)
 
@@ -733,7 +733,7 @@ def test_scan_folder_short_circuits_on_skip_folder(tmp_path):
     assert result.bracket_sets == []
     assert decisions_path.read_bytes() == decisions_bytes
     assert report_path.read_bytes() == report_bytes
-    assert (thumbs_dir / "f0.jpg").exists()
+    assert (thumbs_dir / "f0.thumb").exists()
 
 
 def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_path, monkeypatch):
@@ -815,7 +815,7 @@ def test_cleanup_folder_removes_artifacts_but_not_raws_or_holding(tmp_path):
     (folder / core.DECISIONS_JSON_NAME).write_text("{}", encoding="utf-8")
     thumbs_dir = folder / core.THUMBS_DIR_NAME
     thumbs_dir.mkdir()
-    (thumbs_dir / "f0.jpg").write_bytes(b"x")
+    (thumbs_dir / "f0.thumb").write_bytes(b"x")
     holding = folder / core.DEFAULT_HOLDING_FOLDER
     holding.mkdir()
     (holding / "culled.raf").write_bytes(b"x")
@@ -1597,3 +1597,18 @@ def test_report_lists_your_call_before_picked_for_you(tmp_path, monkeypatch):
         tmp_path / p.name, mtime=float(values[p.name][0]), brightness=values[p.name][1]))
     html = core.scan_folder(tmp_path, gap_seconds=6.0).html_path.read_text(encoding="utf-8")
     assert html.index("Your call (1)") < html.index("Picked for you (1)")
+
+
+def test_thumbnails_are_not_saved_with_an_image_extension(tmp_path, monkeypatch):
+    from PIL import Image
+
+    touch(tmp_path / "a.raf")
+    old = touch(tmp_path / core.THUMBS_DIR_NAME / "a.jpg")
+    monkeypatch.setattr(core, "score_frame", lambda p, focal_length_mm=None: (
+        make_frame(p, mtime=0.0, brightness=50.0), Image.new("RGB", (8, 8))))
+
+    core.scan_folder(tmp_path)
+
+    thumbs = list((tmp_path / core.THUMBS_DIR_NAME).iterdir())
+    assert [t.name for t in thumbs] == ["a.thumb"] and not old.exists()
+    assert thumbs[0].read_bytes().startswith(b"\xff\xd8")

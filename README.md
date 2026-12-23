@@ -64,7 +64,8 @@ Photos).
    - `_bracket_report.html` — a dark contact sheet: every bracket set,
      thumbnails, which frame is the keeper, and why.
    - `_bracket_decisions.json` — the picks behind it, hand-editable.
-   - `_bracket_thumbs/` — the preview JPEGs the report displays.
+   - `_bracket_thumbs/` — the previews the report displays (JPEG data saved as
+     `.thumb`, so Lightroom Classic doesn't import them).
 
    Nothing is moved at this stage.
 

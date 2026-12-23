@@ -54,6 +54,8 @@ def make_handler(root: Path):
     root = root.resolve()
 
     class Handler(SimpleHTTPRequestHandler):
+        extensions_map = {**SimpleHTTPRequestHandler.extensions_map, core.THUMB_EXT: "image/jpeg"}
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(root), **kwargs)
 

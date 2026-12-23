@@ -150,6 +150,9 @@ DEFAULT_HOLDING_FOLDER = "_BracketCulls"
 REPORT_HTML_NAME = "_bracket_report.html"
 DECISIONS_JSON_NAME = "_bracket_decisions.json"
 THUMBS_DIR_NAME = "_bracket_thumbs"
+# Thumbnails are JPEG data under an extension Lightroom Classic doesn't
+# import; browsers recognise the content, and server.py labels it.
+THUMB_EXT = ".thumb"
 INDEX_HTML_NAME = "_bracket_report_index.html"
 
 # RAW files carry their own shot-time orientation in rawpy's
@@ -995,10 +998,13 @@ def scan_folder(
 
     thumbs_dir = folder / THUMBS_DIR_NAME
     thumbs_dir.mkdir(exist_ok=True)
+    # .jpg thumbnails from before 1.6.1, which Lightroom would import.
+    for old in thumbs_dir.glob("*.jpg"):
+        old.unlink()
     frame_cache = (existing or {}).get("frame_cache", {})
 
     def _cache_hit(p: Path, st) -> Optional[dict]:
-        thumb_path = thumbs_dir / f"{p.stem}.jpg"
+        thumb_path = thumbs_dir / f"{p.stem}{THUMB_EXT}"
         cached = frame_cache.get(p.name)
         if (
             cached
@@ -1019,7 +1025,7 @@ def scan_folder(
     focal_map = read_focal_lengths_batch(cache_miss_paths)
 
     def _score_one(p: Path):
-        thumb_name = f"{p.stem}.jpg"
+        thumb_name = f"{p.stem}{THUMB_EXT}"
         thumb_path = thumbs_dir / thumb_name
         cached = cache_hits[p]
         if cached:
@@ -1039,7 +1045,7 @@ def scan_folder(
         scored_result = score_frame(p, focal_length_mm=focal_map.get(p.name))
         if isinstance(scored_result, tuple):
             fr, small_img = scored_result
-            small_img.save(thumb_path, quality=85)
+            small_img.save(thumb_path, format="JPEG", quality=85)
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
         else:
             fr = scored_result
