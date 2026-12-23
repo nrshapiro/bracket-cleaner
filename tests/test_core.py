@@ -85,6 +85,50 @@ def test_choose_keeper_falls_back_to_least_clipped_when_all_exceed_budget():
     assert keeper.path.name == "a.raf"
 
 
+def test_choose_keeper_prefers_sharper_frame_when_near_tied_on_brightness():
+    # Two frames land within BRIGHTNESS_TIE_BAND (8 gray levels) of each
+    # other, both within budget -- the dimmer one is the sharp one (b.raf,
+    # 85 vs a.raf's 90 brightness), e.g. the brighter frame actually had
+    # slight camera shake. Before this fix, choose_keeper always took the
+    # single brightest frame regardless of focus -- that's exactly the
+    # "serious" failure mode this exists to close.
+    frames = [
+        make_frame(Path("a.raf"), 0, brightness=10, clip_hi=0.0, sharpness=5.0),
+        make_frame(Path("b.raf"), 1, brightness=85, clip_hi=1.0, sharpness=40.0),  # sharp, slightly dimmer
+        make_frame(Path("c.raf"), 2, brightness=90, clip_hi=1.5, sharpness=8.0),   # brightest, soft
+    ]
+    keeper = core.choose_keeper(frames, recoverable_clip_pct=5.0)
+    assert keeper.path.name == "b.raf"
+
+
+def test_choose_keeper_does_not_let_sharpness_override_a_real_exposure_difference():
+    # c.raf is both the brightest AND far outside the tie band of the
+    # others -- a genuine AEB bracket, where the dimmer frames reading
+    # "less sharp" is the brightness/Laplacian confound described in
+    # choose_keeper's docstring, not a real focus difference. Sharpness
+    # must never reach across a real exposure gap like this one.
+    frames = [
+        make_frame(Path("a.raf"), 0, brightness=10, clip_hi=0.0, sharpness=40.0),  # dim, "sharp" only because dark
+        make_frame(Path("b.raf"), 1, brightness=50, clip_hi=0.5, sharpness=20.0),
+        make_frame(Path("c.raf"), 2, brightness=90, clip_hi=3.0, sharpness=8.0),   # brightest, correctly chosen
+    ]
+    keeper = core.choose_keeper(frames, recoverable_clip_pct=5.0)
+    assert keeper.path.name == "c.raf"
+
+
+def test_choose_keeper_tie_band_applies_in_over_budget_fallback_too():
+    # All three exceed the clipping budget -- a.raf and b.raf are tied
+    # for least-clipped (within CLIP_PCT_TIE_BAND of each other); b.raf
+    # is the sharper of the two and must win over the literal minimum.
+    frames = [
+        make_frame(Path("a.raf"), 0, brightness=10, clip_hi=6.0, sharpness=6.0),
+        make_frame(Path("b.raf"), 1, brightness=50, clip_hi=6.3, sharpness=25.0),
+        make_frame(Path("c.raf"), 2, brightness=90, clip_hi=30.0, sharpness=50.0),  # not tied, clips far more
+    ]
+    keeper = core.choose_keeper(frames, recoverable_clip_pct=5.0)
+    assert keeper.path.name == "b.raf"
+
+
 def test_scan_folder_flags_hard_set_needing_manual_merge(tmp_path):
     # A genuinely high-dynamic-range set: the keeper (within budget) sits
     # far below the set's brightest frame -- flagged needs_merge.

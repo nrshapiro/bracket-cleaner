@@ -103,6 +103,14 @@ SHADOW_THRESH = 5          # 0-255 gray value counted as "crushed black"
 # bursts fired closer together than --gap).
 BRIGHTNESS_RESET_RATIO = 0.6
 
+# choose_keeper(): how close two frames' primary exposure metric (mean
+# brightness when within budget, clip_hi_pct when falling back) has to be
+# before sharpness decides between them instead. See choose_keeper's
+# docstring for why this has to be a *tie* band, not a blanket sharpness
+# filter across the whole set.
+BRIGHTNESS_TIE_BAND = 8.0       # 0-255 gray levels
+CLIP_PCT_TIE_BAND = 0.5         # percentage points
+
 # A set counts as needing a manual HDR merge when its keeper had to sit
 # below this fraction of the set's brightest frame to avoid blowing
 # highlights -- i.e. there's real highlight detail above the keeper that a
@@ -581,21 +589,46 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
 
 
 def choose_keeper(frames, recoverable_clip_pct: float):
-    """Pick the best-exposed frame: the BRIGHTEST frame whose clipped-
-    highlight area still stays within recoverable_clip_pct -- i.e. push
-    exposure as far right as the clipping budget allows (ETTR), rather than
-    stopping at whichever frame has literally the least clipping. A whole
-    bracket can sit well under the budget (e.g. 0.0%..0.5% clipped across
-    all frames) -- in that case this picks the brightest frame outright,
-    not just one step off the floor.
+    """Pick the best frame: among the frames tied for best exposure, the
+    SHARPEST one.
 
-    If every frame in the set exceeds the budget (a genuinely high-contrast
-    scene), falls back to whichever frame clips least -- the floor is the
-    best available answer there."""
+    "Best exposure" is picked first, same as before: the brightest frame
+    whose clipped-highlight area still stays within recoverable_clip_pct
+    -- i.e. push exposure as far right as the clipping budget allows
+    (ETTR) -- or, if every frame exceeds the budget (a genuinely
+    high-contrast scene), whichever frame clips least.
+
+    Sharpness only breaks ties *within* a band around that best exposure
+    value (BRIGHTNESS_TIE_BAND gray levels, or CLIP_PCT_TIE_BAND
+    percentage points in the over-budget fallback) -- it never overrides
+    a real exposure difference. This was a deliberate, considered choice,
+    not an oversight: sharpness here is a Laplacian-variance measure on
+    the frame's embedded preview, and that measure is itself confounded
+    by brightness -- a genuinely darker frame in an ordinary AEB bracket
+    reads as "less sharp" simply because there's less visible contrast in
+    its shadows, with no connection to actual focus. Letting sharpness
+    compete across the *whole* set would risk this picking a darker,
+    worse-exposed frame from a real exposure bracket for the wrong
+    reason. Restricting it to a tie band sidesteps that: frames within
+    the band are close enough in brightness that the confound is small,
+    so a real sharpness difference there is much more likely to reflect
+    an actual focus/shake difference between frames than an exposure
+    artifact.
+
+    This matters most for close-exposure sets scanned with
+    tiebreak_close_groups on (see scan_folder) -- a safety/focus bracket
+    or burst where every frame sits in essentially the same exposure band
+    by nature, so without this, exposure gave almost no real signal and
+    the keeper was picked close to arbitrarily, with sharpness -- despite
+    being scored on every frame -- never once considered."""
     within_budget = [fr for fr in frames if fr.clip_hi_pct <= recoverable_clip_pct]
     if within_budget:
-        return max(within_budget, key=lambda fr: fr.mean_brightness)
-    return min(frames, key=lambda fr: fr.clip_hi_pct)
+        best = max(fr.mean_brightness for fr in within_budget)
+        tied = [fr for fr in within_budget if best - fr.mean_brightness <= BRIGHTNESS_TIE_BAND]
+    else:
+        best = min(fr.clip_hi_pct for fr in frames)
+        tied = [fr for fr in frames if fr.clip_hi_pct - best <= CLIP_PCT_TIE_BAND]
+    return max(tied, key=lambda fr: fr.sharpness)
 
 
 def load_existing_decisions(folder: Path, progress_cb: ProgressCB = None) -> Optional[dict]:

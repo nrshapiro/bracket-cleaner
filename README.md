@@ -114,6 +114,17 @@ a budget (default 5%, adjustable in the GUI or via `--recoverable-clip`)
 simply avoiding all clipping. If every frame in a set exceeds the
 budget, it falls back to whichever frame clips least.
 
+When two or more frames land within a few gray levels of that best
+exposure, the **sharpest** of those near-tied frames is kept, rather
+than the literal brightest one, so a frame with slight camera shake or
+a focus miss doesn't win purely for being marginally brighter. This
+only breaks ties among closely-exposed frames — it never overrides a
+real exposure difference, since a genuinely darker frame reads as
+"less sharp" by this measure anyway and sharpness-across-a-real-gap
+would make the wrong kind of comparison. This matters most for
+same-exposure safety/focus bracket sets (see below), where exposure
+alone gives almost no signal to pick from.
+
 A set is flagged **"high dynamic range — consider a manual HDR merge"**
 when the keeper had to sit well below the set's brightest frame to stay
 under budget: real highlight detail likely exists above it that no
