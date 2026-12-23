@@ -350,8 +350,11 @@ def test_panorama_burst_spread_falls_under_min_ratio():
 def test_scan_folder_excludes_panorama_burst_from_bracket_sets(tmp_path, monkeypatch):
     """End-to-end reproduction of the real bug: three RAF frames shot 2-4s
     apart with near-identical brightness (an in-camera panorama sweep, the
-    exact Elk Lake case Neil hit) must NOT be turned into a bracket set --
-    nothing in it may be marked "move"."""
+    exact Elk Lake case Neil hit) must NOT be turned into a bracket set.
+    A keeper is still proposed (one "keep", the rest "move") so Neil can
+    approve archiving the group with one click, but resolution defaults
+    to "leave_alone" -- n_move (bracket_sets only) must stay 0 either way,
+    since nothing here is ever moved just because a scan happened."""
     folder = tmp_path / "shoot"
     folder.mkdir()
     names = ["XT1A9508.RAF", "XT1A9509.RAF", "XT1A9510.RAF"]
@@ -375,7 +378,9 @@ def test_scan_folder_excludes_panorama_burst_from_bracket_sets(tmp_path, monkeyp
     assert len(result.excluded_bursts) == 1
     burst = result.excluded_bursts[0]
     assert {fr.path.name for fr in burst.frames} == set(names)
-    assert all(fr.action == "keep" for fr in burst.frames)
+    assert burst.resolution == "leave_alone"
+    assert sum(1 for fr in burst.frames if fr.action == "keep") == 1
+    assert sum(1 for fr in burst.frames if fr.action == "move") == 2
     assert result.n_move == 0
 
 
@@ -1262,8 +1267,10 @@ def test_scan_folder_classifies_excluded_panorama_burst(tmp_path, monkeypatch):
     assert burst.max_content_hash_distance == core.hamming_distance(hashes[0], hashes[-1])
     assert result.n_panorama_likely == 1
     assert result.n_burst_likely == 0
-    # Still informational only -- nothing here was moved.
-    assert all(fr.action == "keep" for fr in burst.frames)
+    # A keeper is proposed, but resolution defaults to leave_alone --
+    # nothing here was actually moved.
+    assert burst.resolution == "leave_alone"
+    assert sum(1 for fr in burst.frames if fr.action == "keep") == 1
     assert result.n_move == 0
 
 
@@ -1293,3 +1300,159 @@ def test_scan_folder_classifies_excluded_burst_as_burst_likely(tmp_path, monkeyp
     assert burst.classification == "burst_likely"
     assert result.n_burst_likely == 1
     assert result.n_panorama_likely == 0
+
+
+def test_apply_folder_leaves_excluded_burst_alone_by_default(tmp_path):
+    """A fresh scan's excluded_bursts always default to resolution
+    "leave_alone" -- apply must not move anything in them, even though
+    each frame already carries a proposed "action"."""
+    folder = tmp_path / "shoot"
+    keep = touch(folder / "p1.raf", b"p1-data")
+    move1 = touch(folder / "p2.raf", b"p2-data")
+    move2 = touch(folder / "p3.raf", b"p3-data")
+
+    decisions = {
+        "_comment": "test",
+        "sets": [],
+        "excluded_bursts": [{
+            "burst": 1,
+            "resolution": "leave_alone",
+            "spread_ratio": 1.05,
+            "classification": "panorama_likely",
+            "max_content_hash_distance": 28,
+            "frames": [
+                {"path": "p1.raf", "action": "keep"},
+                {"path": "p2.raf", "action": "move"},
+                {"path": "p3.raf", "action": "move"},
+            ],
+        }],
+    }
+    (folder / core.DECISIONS_JSON_NAME).write_text(json.dumps(decisions), encoding="utf-8")
+
+    result = core.apply_folder(folder, holding_name="_Culls")
+
+    assert result.moved == 0
+    assert keep.exists() and move1.exists() and move2.exists()
+    assert not (folder / "_Culls").exists()
+
+
+def test_apply_folder_moves_excluded_burst_when_resolution_is_archive_best(tmp_path):
+    """Flipping resolution to "archive_best" (Neil's explicit yes) makes
+    apply treat the group exactly like a bracket set: move every frame
+    whose proposed "action" is "move", keep the rest."""
+    folder = tmp_path / "shoot"
+    keep = touch(folder / "p1.raf", b"p1-data")
+    move1 = touch(folder / "p2.raf", b"p2-data")
+    move2 = touch(folder / "p3.raf", b"p3-data")
+
+    decisions = {
+        "_comment": "test",
+        "sets": [],
+        "excluded_bursts": [{
+            "burst": 1,
+            "resolution": "archive_best",
+            "spread_ratio": 1.05,
+            "classification": "burst_likely",
+            "max_content_hash_distance": 2,
+            "frames": [
+                {"path": "p1.raf", "action": "keep"},
+                {"path": "p2.raf", "action": "move"},
+                {"path": "p3.raf", "action": "move"},
+            ],
+        }],
+    }
+    (folder / core.DECISIONS_JSON_NAME).write_text(json.dumps(decisions), encoding="utf-8")
+
+    result = core.apply_folder(folder, holding_name="_Culls")
+
+    assert result.moved == 2
+    assert keep.exists()
+    assert not move1.exists() and not move2.exists()
+    holding = folder / "_Culls"
+    assert (holding / "p2.raf").exists() and (holding / "p3.raf").exists()
+
+
+def test_carry_forward_excluded_resolutions_preserves_archive_best_choice():
+    previous = {
+        "excluded_bursts": [{
+            "burst": 1, "resolution": "archive_best",
+            "frames": [{"path": "a.raf"}, {"path": "b.raf"}, {"path": "c.raf"}],
+        }],
+    }
+    burst = core.ExcludedBurst(
+        frames=[
+            make_frame(Path("a.raf"), 0, brightness=70.0),
+            make_frame(Path("b.raf"), 1, brightness=70.0),
+            make_frame(Path("c.raf"), 2, brightness=70.0),
+        ],
+        index=1,  # renumbered the same way by this fresh scan
+    )
+    result = core.ScanResult(folder=Path("."), excluded_bursts=[burst])
+
+    n = core.carry_forward_excluded_resolutions(result, previous)
+
+    assert n == 1
+    assert burst.resolution == "archive_best"
+
+
+def test_carry_forward_excluded_resolutions_ignores_changed_group_membership():
+    # A different set of files under the same index -- e.g. a file was
+    # added or removed from this folder since the last scan -- must NOT
+    # inherit the old resolution; it's really a different group.
+    previous = {
+        "excluded_bursts": [{
+            "burst": 1, "resolution": "archive_best",
+            "frames": [{"path": "a.raf"}, {"path": "b.raf"}],
+        }],
+    }
+    burst = core.ExcludedBurst(
+        frames=[
+            make_frame(Path("a.raf"), 0, brightness=70.0),
+            make_frame(Path("b.raf"), 1, brightness=70.0),
+            make_frame(Path("new.raf"), 2, brightness=70.0),
+        ],
+        index=1,
+    )
+    result = core.ScanResult(folder=Path("."), excluded_bursts=[burst])
+
+    n = core.carry_forward_excluded_resolutions(result, previous)
+
+    assert n == 0
+    assert burst.resolution == "leave_alone"
+
+
+def test_scan_folder_treats_bracketed_panorama_positions_as_independent_bracket_sets(tmp_path, monkeypatch):
+    """Neil's "bracketed panorama" case: two pan positions, each fired as
+    its own 3-frame exposure bracket, back to back with no real time gap.
+    Each position must become its own bracket set with its own keeper --
+    exactly the "reduce to one frame per sweep portion" he described --
+    with nothing landing in excluded_bursts. This already works today via
+    group_into_sets' brightness-reset split; this test just locks it in."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    # Position 1: AEB ramp 4 -> 8 -> 29 (real-shaped values, see
+    # test_real_bracket_spread_clears_min_ratio), then position 2 resets
+    # back down to its own 4 -> 8 -> 29 ramp, fired right after.
+    names = [f"pos{p}_{i}.raf" for p in (1, 2) for i in range(3)]
+    brightnesses = [3.9, 7.7, 29.0] * 2
+    mtimes = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]  # all within one --gap window
+    for n in names:
+        touch(folder / n)
+
+    frames_by_name = {
+        n: make_frame(folder / n, mtime=t, brightness=b)
+        for n, t, b in zip(names, mtimes, brightnesses)
+    }
+
+    def fake_score_frame(path, focal_length_mm=None):
+        return frames_by_name[path.name]
+
+    monkeypatch.setattr(core, "score_frame", fake_score_frame)
+    result = core.scan_folder(folder, gap_seconds=6.0)
+
+    assert result.excluded_bursts == []
+    assert len(result.bracket_sets) == 2
+    for bset in result.bracket_sets:
+        assert len(bset.frames) == 3
+        assert sum(1 for fr in bset.frames if fr.action == "keep") == 1
+        assert sum(1 for fr in bset.frames if fr.action == "move") == 2

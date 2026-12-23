@@ -239,14 +239,28 @@ class ExcludedBurst:
     what it actually is.
 
     classification is a best-effort label from classify_close_exposure_group
-    ("panorama_likely", "burst_likely", or "unknown") -- informational only
-    for now. Nothing reads it to change what gets moved; it exists so the
-    label can be checked against folders you already know the answer for
-    before it's ever wired up to drive automation."""
+    ("panorama_likely", "burst_likely", or "unknown") -- shown as a hint in
+    the report, never trusted to decide anything by itself (it got a real
+    panorama wrong -- see the Dec 2026 Elk Lake check). What actually
+    happens to this group is always Neil's explicit per-group yes/no call
+    (resolution), never automatic.
+
+    Every frame still gets a proposed "keep"/"move" action (same
+    choose_keeper call a real bracket set uses -- near-identical exposure
+    puts every frame in one tie band, so sharpness alone decides), but
+    those actions only take effect if resolution is flipped to
+    "archive_best"; at "leave_alone" (the default, and the only thing a
+    fresh scan ever sets), apply_folder ignores this group entirely, same
+    as before this feature existed. index gives each group a stable
+    identity across rescans, same role BracketSet.index plays, used to
+    carry a hand-picked resolution forward (see
+    carry_forward_excluded_resolutions)."""
     frames: list = field(default_factory=list)
     spread_ratio: float = 1.0
     classification: str = "unknown"
     max_content_hash_distance: int = 0
+    index: int = 0
+    resolution: str = "leave_alone"   # or "archive_best" -- Neil's explicit call only
 
 
 @dataclass
@@ -734,9 +748,10 @@ def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
     review. Returns how many frames were overridden, for a readable scan
     summary line.
 
-    Mutates result.bracket_sets in place. Only "sets" entries carry a
-    per-frame action today (excluded_bursts and singles have none to
-    preserve), so that's all this looks at."""
+    Mutates result.bracket_sets in place. Singles have no action to
+    preserve; excluded_bursts carry a group-level "resolution" instead of
+    a per-frame override -- see carry_forward_excluded_resolutions for
+    that one."""
     prev_actions = {}
     for s in previous.get("sets", []):
         for fr in s.get("frames", []):
@@ -749,6 +764,36 @@ def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
             if prior in ("keep", "move") and prior != fr.action:
                 fr.action = prior
                 n_overridden += 1
+    return n_overridden
+
+
+def carry_forward_excluded_resolutions(result: ScanResult, previous: dict) -> int:
+    """Re-apply any hand-picked "resolution" ("leave_alone" or
+    "archive_best") from a previous _bracket_decisions.json onto this
+    fresh scan's excluded_bursts, so re-scanning a folder doesn't reset an
+    already-reviewed panorama/burst group back to "leave_alone".
+
+    Matched by the exact set of frame filenames in the group (excluded
+    bursts have no per-frame overrides to key off, unlike bracket sets --
+    the whole group gets one resolution), not by index, since a fresh
+    scan's excluded_bursts are renumbered in whatever order group_into_sets
+    produces them in, which an added-or-removed file elsewhere in the
+    folder can shift. A group whose frame set doesn't exactly match any
+    previous group (new since the last scan, or its membership changed)
+    simply keeps its fresh default ("leave_alone"). Returns how many
+    groups were overridden."""
+    prev_by_frameset = {}
+    for b in previous.get("excluded_bursts", []):
+        key = frozenset(fr["path"] for fr in b.get("frames", []))
+        prev_by_frameset[key] = b.get("resolution")
+
+    n_overridden = 0
+    for burst in result.excluded_bursts:
+        key = frozenset(fr.path.name for fr in burst.frames)
+        prior = prev_by_frameset.get(key)
+        if prior in ("leave_alone", "archive_best") and prior != burst.resolution:
+            burst.resolution = prior
+            n_overridden += 1
     return n_overridden
 
 
@@ -919,6 +964,7 @@ def scan_folder(
 
     bracket_sets, singles, excluded_bursts = [], [], []
     set_idx = 0
+    excluded_idx = 0
     for g in groups:
         if len(g) < 2:
             singles.extend(g)
@@ -932,13 +978,20 @@ def scan_folder(
         if is_close_exposure and not tiebreak_close_groups:
             # Time-clustered, but exposure barely varies -- not a
             # confident AEB bracket (a panorama sweep or same-exposure
-            # burst). Leave every frame alone rather than picking a
-            # "best" one, unless tiebreak_close_groups opted into that.
+            # burst). Still propose a keeper (near-identical exposure
+            # means every frame sits in one tie band, so choose_keeper
+            # picks on sharpness alone) -- but it's only a proposal.
+            # Nothing is moved unless Neil explicitly flips this group's
+            # resolution to "archive_best" in the report; a fresh scan
+            # always defaults to "leave_alone", same as before this
+            # feature existed.
+            keeper = choose_keeper(g, recoverable_clip_pct)
             for fr in g:
-                fr.action = "keep"
+                fr.action = "keep" if fr is keeper else "move"
+            excluded_idx += 1
             classification, max_dist = classify_close_exposure_group(g)
             excluded_bursts.append(ExcludedBurst(
-                frames=g, spread_ratio=spread_ratio,
+                frames=g, spread_ratio=spread_ratio, index=excluded_idx,
                 classification=classification, max_content_hash_distance=max_dist,
             ))
             continue
@@ -980,6 +1033,7 @@ def scan_folder(
     result.excluded_bursts = excluded_bursts
 
     n_overridden = carry_forward_overrides(result, existing) if existing else 0
+    n_resolutions_kept = carry_forward_excluded_resolutions(result, existing) if existing else 0
 
     result.html_path = folder / REPORT_HTML_NAME
     result.json_path = folder / DECISIONS_JSON_NAME
@@ -987,6 +1041,8 @@ def scan_folder(
     if progress_cb:
         excluded_note = f", {len(excluded_bursts)} pano/burst group(s) left alone" if excluded_bursts else ""
         override_note = f", kept {n_overridden} previous override(s)" if n_overridden else ""
+        if n_resolutions_kept:
+            override_note += f", kept {n_resolutions_kept} previous pano/burst decision(s)"
         progress_cb(
             f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} single file(s) left alone"
             f"{excluded_note}{override_note}"
@@ -1061,6 +1117,12 @@ REPORT_SCRIPT = """
       const frame = bset && bset.frames.find(function (f) { return f.path === cb.dataset.path; });
       if (frame) cb.checked = frame.action === 'move';
     });
+    const burstByIndex = {};
+    (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
+    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+      const burst = burstByIndex[parseInt(cb.dataset.burst, 10)];
+      if (burst) cb.checked = burst.resolution === 'archive_best';
+    });
     const skipCb = document.getElementById('skip-folder-checkbox');
     if (skipCb) skipCb.checked = !!decisions.skip_folder;
   }
@@ -1076,6 +1138,12 @@ REPORT_SCRIPT = """
           count += 1;
         }
       });
+      document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+        if (cb.checked) {
+          bytes += parseInt(cb.dataset.bytes, 10) || 0;
+          count += parseInt(cb.dataset.count, 10) || 0;
+        }
+      });
     }
     const el = document.getElementById('live-count');
     if (el) {
@@ -1086,6 +1154,9 @@ REPORT_SCRIPT = """
   }
 
   document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
+    cb.addEventListener('change', recompute);
+  });
+  document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
     cb.addEventListener('change', recompute);
   });
   const skipCbInit = document.getElementById('skip-folder-checkbox');
@@ -1141,6 +1212,12 @@ REPORT_SCRIPT = """
       if (!bset) return;
       const frame = bset.frames.find(function (f) { return f.path === cb.dataset.path; });
       if (frame) frame.action = cb.checked ? 'move' : 'keep';
+    });
+    const burstByIndex = {};
+    (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
+    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+      const burst = burstByIndex[parseInt(cb.dataset.burst, 10)];
+      if (burst) burst.resolution = cb.checked ? 'archive_best' : 'leave_alone';
     });
     const skipCb = document.getElementById('skip-folder-checkbox');
     decisions.skip_folder = !!(skipCb && skipCb.checked);
@@ -1207,16 +1284,23 @@ def build_report(result: ScanResult) -> None:
     decisions = {"_comment": (
         "Edit \"action\" to \"keep\" or \"move\" for any frame you want to "
         "flip, then re-apply. Do not edit set numbers or paths. "
-        "excluded_bursts are left as \"keep\" and not touched by apply -- "
-        "edit their frames' actions too if you actually want to cull one. "
+        "excluded_bursts each carry a group-level \"resolution\": "
+        "\"leave_alone\" (the default -- apply ignores this group entirely, "
+        "whatever any individual frame's \"action\" says) or \"archive_best\" "
+        "(apply moves every frame in the group marked \"move\", keeping the "
+        "one marked \"keep\" -- same proposed keeper a real bracket set "
+        "would get). Flip resolution only for a group you've actually "
+        "looked at; its \"classification\" hint is not reliable enough to "
+        "trust on its own. "
         "Or just check/uncheck boxes in _bracket_report.html and use its "
         "\"Save my overrides\" button instead of hand-editing this file. "
         "skip_folder: true means ignore every frame's action here and move "
         "nothing in this folder at all -- and a rescan of a skipped folder "
         "is a no-op, nothing here is touched. Otherwise, rescanning a "
         "folder (e.g. after adding more photos to it) keeps every "
-        "already-reviewed frame's action exactly as you left it; only "
-        "frames new since the last scan get a fresh default action."
+        "already-reviewed frame's action and every excluded_bursts group's "
+        "resolution exactly as you left it; only frames/groups new since "
+        "the last scan get a fresh default."
     ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes,
         "skip_folder": False, "frame_cache": {}}
 
@@ -1326,21 +1410,31 @@ def build_report(result: ScanResult) -> None:
     if result.excluded_bursts:
         burst_blocks = []
         for burst in result.excluded_bursts:
+            move_bytes = sum(fr.size_bytes for fr in burst.frames if fr.action == "move")
+            move_count = sum(1 for fr in burst.frames if fr.action == "move")
             decisions["excluded_bursts"].append({
+                "burst": burst.index,
+                "resolution": burst.resolution,
                 "spread_ratio": round(burst.spread_ratio, 2),
                 "classification": burst.classification,
                 "max_content_hash_distance": burst.max_content_hash_distance,
                 "frames": [
-                    {"path": str(fr.path.name), "mean_brightness": round(fr.mean_brightness, 1)}
+                    {
+                        "path": str(fr.path.name), "action": fr.action,
+                        "mean_brightness": round(fr.mean_brightness, 1),
+                    }
                     for fr in burst.frames
                 ],
             })
             thumbs_html = ""
             for fr in burst.frames:
+                is_keeper = fr.action == "keep"
+                border = "#2e7d32" if is_keeper else "#888"
+                label = "proposed KEEP" if is_keeper else "proposed archive"
                 thumbs_html += f"""
                 <div class="frame">
-                  <img src="{fr.thumb_rel}" style="border:4px solid #666">
-                  <div class="label" style="color:#999">left alone</div>
+                  <img src="{fr.thumb_rel}" style="border:4px solid {border}">
+                  <div class="label" style="color:{border}">{label}</div>
                   <div class="meta">{fr.path.name}<br>brightness {fr.mean_brightness:.0f}</div>
                 </div>"""
             classification_label = {
@@ -1350,17 +1444,25 @@ def build_report(result: ScanResult) -> None:
                                 'content stays similar across the set',
                 "unknown": '<b>could not classify</b> (not enough readable frames)',
             }[burst.classification]
+            checked = "checked" if burst.resolution == "archive_best" else ""
             burst_blocks.append(f"""
             <div class="bracket-set">
               <h3>{len(burst.frames)} frames shot close together, exposure barely varies
                 ({burst.spread_ratio:.2f}&times; spread)</h3>
-              <div class="excluded-note">Grouped by timing, but this isn\u2019t an exposure bracket \u2014
-                probably a panorama sweep or a locked-exposure burst. Nothing here was touched; if any
-                of these really are redundant takes, cull them yourself.<br>
+              <div class="excluded-note">Grouped by timing, but this isn\u2019t a confident exposure bracket \u2014
+                probably a panorama sweep or a same-framing safety burst. A keeper is proposed above
+                (green border) the same way a real bracket's would be, but <b>nothing moves unless you
+                say so</b> for this specific group.<br>
                 {classification_label} (max scene-content difference in this group:
                 {burst.max_content_hash_distance}/64 bits). This classification is
-                <b>not yet verified</b> against real shoots -- check it against a folder you already
-                know the answer for before trusting it.</div>
+                <b>not reliable yet</b> (it called a known real panorama "burst_likely" on first check)
+                -- use it as a hint, not an answer; judge by the thumbnails yourself.</div>
+              <label class="cb-label" style="font-size:.95em;">
+                <input type="checkbox" class="burst-resolution-checkbox"
+                       data-burst="{burst.index}" data-bytes="{move_bytes}" data-count="{move_count}" {checked}>
+                Archive the non-keeper frame(s) in this group ({move_count} file(s), ~{human_size(move_bytes)}) \u2014
+                leave unchecked to keep every frame here untouched
+              </label>
               <div class="frames">{thumbs_html}</div>
             </div>""")
         excluded_html = "".join(burst_blocks)
@@ -1528,6 +1630,35 @@ SIDECAR_EXTS = {
 }
 
 
+def _move_frame_to_holding(
+    src: Path, holding: Path, result: ApplyResult, progress_cb: ProgressCB = None
+) -> None:
+    """Move one frame and any sidecars that share its base name into
+    holding (created on first use), recording what happened onto result.
+    Shared by apply_folder's bracket-set loop and its excluded_bursts
+    loop, so a real bracket's "move" and an approved excluded-group's
+    "move" land in the same place through the same code."""
+    if not src.exists():
+        result.errors.append((src, "missing, skipped"))
+        return
+    holding.mkdir(exist_ok=True)
+    targets = [src]
+    for ext in SIDECAR_EXTS:
+        sidecar = src.with_suffix(ext)
+        if sidecar.exists():
+            targets.append(sidecar)
+    for t in targets:
+        dest = holding / t.name
+        try:
+            shutil.move(str(t), str(dest))
+            result.moved += 1
+            result.moved_names.append(t.name)
+            if progress_cb:
+                progress_cb(f"Moved: {t.name} -> {dest}")
+        except OSError as e:
+            result.errors.append((t, str(e)))
+
+
 def apply_folder(
     folder: Path,
     holding_name: str = DEFAULT_HOLDING_FOLDER,
@@ -1555,26 +1686,19 @@ def apply_folder(
         for fr in bset["frames"]:
             if fr["action"] != "move":
                 continue
-            src = folder / fr["path"]
-            if not src.exists():
-                result.errors.append((src, "missing, skipped"))
+            _move_frame_to_holding(folder / fr["path"], holding, result, progress_cb)
+
+    # excluded_bursts (panorama/burst-shaped groups left out of bracket
+    # detection) are untouched unless Neil explicitly approved this
+    # specific group -- "leave_alone" (the default a fresh scan always
+    # sets) is skipped entirely here, whatever any frame's "action" says.
+    for burst in decisions.get("excluded_bursts", []):
+        if burst.get("resolution") != "archive_best":
+            continue
+        for fr in burst.get("frames", []):
+            if fr.get("action") != "move":
                 continue
-            holding.mkdir(exist_ok=True)
-            targets = [src]
-            for ext in SIDECAR_EXTS:
-                sidecar = src.with_suffix(ext)
-                if sidecar.exists():
-                    targets.append(sidecar)
-            for t in targets:
-                dest = holding / t.name
-                try:
-                    shutil.move(str(t), str(dest))
-                    result.moved += 1
-                    result.moved_names.append(t.name)
-                    if progress_cb:
-                        progress_cb(f"Moved: {t.name} -> {dest}")
-                except OSError as e:
-                    result.errors.append((t, str(e)))
+            _move_frame_to_holding(folder / fr["path"], holding, result, progress_cb)
 
     if result.moved:
         result.holding_dir = holding
