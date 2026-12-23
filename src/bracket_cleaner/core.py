@@ -61,13 +61,15 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
-import exifread
 import numpy as np
 import rawpy
 from PIL import Image
@@ -100,6 +102,14 @@ SHADOW_THRESH = 5          # 0-255 gray value counted as "crushed black"
 # new bracket ramp started back-to-back with no real time gap (two AEB
 # bursts fired closer together than --gap).
 BRIGHTNESS_RESET_RATIO = 0.6
+
+# choose_keeper(): how close two frames' primary exposure metric (mean
+# brightness when within budget, clip_hi_pct when falling back) has to be
+# before sharpness decides between them instead. See choose_keeper's
+# docstring for why this has to be a *tie* band, not a blanket sharpness
+# filter across the whole set.
+BRIGHTNESS_TIE_BAND = 8.0       # 0-255 gray levels
+CLIP_PCT_TIE_BAND = 0.5         # percentage points
 
 # A set counts as needing a manual HDR merge when its keeper had to sit
 # below this fraction of the set's brightest frame to avoid blowing
@@ -355,30 +365,85 @@ def discover_shoot_folders(root: Path, recurse: bool, holding_name: str = DEFAUL
     return sorted(folders)
 
 
-def read_focal_length_mm(path: Path) -> Optional[float]:
-    """Cheap EXIF-only focal length read -- deliberately NOT rawpy's
-    raw.other.focal_length, which triggers LibRaw's full raw-sensor
+def _find_exiftool() -> Optional[str]:
+    """Locate an exiftool executable: bundled next to a frozen (PyInstaller
+    --onefile) build first, falling back to one already on PATH (useful in
+    dev environments and the test/CI job, where exiftool may be installed
+    system-wide). Returns None if neither is found -- callers must treat
+    that as "focal length unavailable", never raise."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "exiftool_bin" / "exiftool.exe"
+            if bundled.exists():
+                return str(bundled)
+    return shutil.which("exiftool")
+
+
+def read_focal_lengths_batch(paths: list[Path]) -> dict[str, Optional[float]]:
+    """Read EXIF FocalLength (standard tag 0x920A, ExifIFD) for many files
+    in a single exiftool call, keyed by filename. Deliberately NOT
+    rawpy's raw.other.focal_length, which triggers LibRaw's full raw-sensor
     unpack (self.p.unpack()) just to expose that one field, a genuinely
     expensive extra step beyond the embedded-thumbnail read score_frame
     already does (confirmed by reading rawpy's own _rawpy.pyx source).
-    exifread reads EXIF straight from the file header instead, without
-    touching raw sensor data. Not yet verified against Neil's actual Fuji
-    RAF / Nikon NEF / Olympus ORF files -- returns None (never raises) on
-    any read failure or missing tag, so an unsupported/unreadable file
-    just means this grouping signal is skipped for it, never a wrong
-    split or a wrongly merged group."""
+
+    Was previously read with the `exifread` library, which turned out
+    unable to parse Fuji .RAF files at all -- confirmed directly against
+    one of Neil's real RAF files: exifread returns zero tags ("File format
+    not recognized") rather than raising, so every focal length silently
+    came back None and the grouping split never fired. exiftool has
+    genuinely comprehensive raw-format support and is used here instead.
+
+    Batched into one subprocess call per scan (via an -@ argfile, so very
+    long file lists don't hit a command-line length limit) rather than one
+    call per file, both because repeated process-spawn overhead would
+    undercut the scoring parallelization and because a single exiftool
+    process is not meant to be shared across the scoring thread pool.
+    Returns {} (so every .get() comes back None) if exiftool isn't found
+    or the call fails for any reason -- this must never raise, since
+    focal-length grouping is a best-effort signal, not a requirement."""
+    result: dict[str, Optional[float]] = {}
+    if not paths:
+        return result
+    exe = _find_exiftool()
+    if not exe:
+        return result
+    argfile_path = None
     try:
-        with open(path, "rb") as fh:
-            tags = exifread.process_file(fh, details=False, stop_tag="EXIF FocalLength")
-        tag = tags.get("EXIF FocalLength")
-        if tag is None or not tag.values:
-            return None
-        val = tag.values[0]
-        if hasattr(val, "num") and hasattr(val, "den") and val.den:
-            return float(val.num) / float(val.den)
-        return float(val)
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", delete=False, encoding="utf-8"
+        ) as argfile:
+            for p in paths:
+                argfile.write(str(p) + "\n")
+            argfile_path = argfile.name
+        proc = subprocess.run(
+            [exe, "-j", "-n", "-FocalLength", "-@", argfile_path],
+            capture_output=True, text=True, timeout=120,
+        )
+        entries = json.loads(proc.stdout) if proc.stdout.strip() else []
+        for entry in entries:
+            src = entry.get("SourceFile")
+            if not src:
+                continue
+            fl = entry.get("FocalLength")
+            result[Path(src).name] = float(fl) if isinstance(fl, (int, float)) else None
     except Exception:
-        return None
+        return {}
+    finally:
+        if argfile_path:
+            try:
+                os.unlink(argfile_path)
+            except OSError:
+                pass
+    return result
+
+
+def read_focal_length_mm(path: Path) -> Optional[float]:
+    """Single-file convenience wrapper around read_focal_lengths_batch, for
+    tests and one-off lookups. Spawns one exiftool process per call -- when
+    scoring many files, call read_focal_lengths_batch directly instead."""
+    return read_focal_lengths_batch([path]).get(path.name)
 
 
 def content_hash_of(gray: np.ndarray) -> int:
@@ -401,10 +466,18 @@ def hamming_distance(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-def score_frame(path: Path):
+def score_frame(path: Path, focal_length_mm: Optional[float] = None):
     """Read a RAW file's embedded preview and score it. Returns a bare
     Frame on read failure (with .reason set), or (Frame, small_PIL_image)
-    on success for thumbnail generation."""
+    on success for thumbnail generation.
+
+    focal_length_mm is looked up by the caller (see scan_folder), via a
+    single batched read_focal_lengths_batch() call for every file being
+    scored this run, rather than read here per-file -- exiftool is a
+    subprocess call, and one per file would undercut the scoring thread
+    pool's parallelization. Pass None (the default) when no batch lookup
+    was done, e.g. in tests or one-off calls; that's a normal, supported
+    "focal length unknown" state, same as an unreadable EXIF tag."""
     st = path.stat()
     f = Frame(path=path, mtime=st.st_mtime, size_bytes=st.st_size)
     try:
@@ -422,7 +495,7 @@ def score_frame(path: Path):
     if rotate is not None:
         img = img.transpose(rotate)
     f.orientation = "portrait" if flip in (5, 6) else "landscape"
-    f.focal_length_mm = read_focal_length_mm(path)
+    f.focal_length_mm = focal_length_mm
 
     arr = np.array(img)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -516,21 +589,46 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
 
 
 def choose_keeper(frames, recoverable_clip_pct: float):
-    """Pick the best-exposed frame: the BRIGHTEST frame whose clipped-
-    highlight area still stays within recoverable_clip_pct -- i.e. push
-    exposure as far right as the clipping budget allows (ETTR), rather than
-    stopping at whichever frame has literally the least clipping. A whole
-    bracket can sit well under the budget (e.g. 0.0%..0.5% clipped across
-    all frames) -- in that case this picks the brightest frame outright,
-    not just one step off the floor.
+    """Pick the best frame: among the frames tied for best exposure, the
+    SHARPEST one.
 
-    If every frame in the set exceeds the budget (a genuinely high-contrast
-    scene), falls back to whichever frame clips least -- the floor is the
-    best available answer there."""
+    "Best exposure" is picked first, same as before: the brightest frame
+    whose clipped-highlight area still stays within recoverable_clip_pct
+    -- i.e. push exposure as far right as the clipping budget allows
+    (ETTR) -- or, if every frame exceeds the budget (a genuinely
+    high-contrast scene), whichever frame clips least.
+
+    Sharpness only breaks ties *within* a band around that best exposure
+    value (BRIGHTNESS_TIE_BAND gray levels, or CLIP_PCT_TIE_BAND
+    percentage points in the over-budget fallback) -- it never overrides
+    a real exposure difference. This was a deliberate, considered choice,
+    not an oversight: sharpness here is a Laplacian-variance measure on
+    the frame's embedded preview, and that measure is itself confounded
+    by brightness -- a genuinely darker frame in an ordinary AEB bracket
+    reads as "less sharp" simply because there's less visible contrast in
+    its shadows, with no connection to actual focus. Letting sharpness
+    compete across the *whole* set would risk this picking a darker,
+    worse-exposed frame from a real exposure bracket for the wrong
+    reason. Restricting it to a tie band sidesteps that: frames within
+    the band are close enough in brightness that the confound is small,
+    so a real sharpness difference there is much more likely to reflect
+    an actual focus/shake difference between frames than an exposure
+    artifact.
+
+    This matters most for close-exposure sets scanned with
+    tiebreak_close_groups on (see scan_folder) -- a safety/focus bracket
+    or burst where every frame sits in essentially the same exposure band
+    by nature, so without this, exposure gave almost no real signal and
+    the keeper was picked close to arbitrarily, with sharpness -- despite
+    being scored on every frame -- never once considered."""
     within_budget = [fr for fr in frames if fr.clip_hi_pct <= recoverable_clip_pct]
     if within_budget:
-        return max(within_budget, key=lambda fr: fr.mean_brightness)
-    return min(frames, key=lambda fr: fr.clip_hi_pct)
+        best = max(fr.mean_brightness for fr in within_budget)
+        tied = [fr for fr in within_budget if best - fr.mean_brightness <= BRIGHTNESS_TIE_BAND]
+    else:
+        best = min(fr.clip_hi_pct for fr in frames)
+        tied = [fr for fr in frames if fr.clip_hi_pct - best <= CLIP_PCT_TIE_BAND]
+    return max(tied, key=lambda fr: fr.sharpness)
 
 
 def load_existing_decisions(folder: Path, progress_cb: ProgressCB = None) -> Optional[dict]:
@@ -691,10 +789,8 @@ def scan_folder(
     thumbs_dir.mkdir(exist_ok=True)
     frame_cache = (existing or {}).get("frame_cache", {})
 
-    def _score_one(p: Path):
-        thumb_name = f"{p.stem}.jpg"
-        thumb_path = thumbs_dir / thumb_name
-        st = p.stat()
+    def _cache_hit(p: Path, st) -> Optional[dict]:
+        thumb_path = thumbs_dir / f"{p.stem}.jpg"
         cached = frame_cache.get(p.name)
         if (
             cached
@@ -702,6 +798,24 @@ def scan_folder(
             and cached.get("size_bytes") == st.st_size
             and thumb_path.exists()
         ):
+            return cached
+        return None
+
+    # One stat() per file up front, reused for both the cache check and the
+    # scoring pass below, so files whose cache is still valid are never
+    # touched again. Only genuine cache misses get a (batched) exiftool
+    # focal-length lookup -- an unchanged file costs nothing extra here.
+    stats = {p: p.stat() for p in raws}
+    cache_hits = {p: _cache_hit(p, stats[p]) for p in raws}
+    cache_miss_paths = [p for p in raws if cache_hits[p] is None]
+    focal_map = read_focal_lengths_batch(cache_miss_paths)
+
+    def _score_one(p: Path):
+        thumb_name = f"{p.stem}.jpg"
+        thumb_path = thumbs_dir / thumb_name
+        cached = cache_hits[p]
+        if cached:
+            st = stats[p]
             fr = Frame(
                 path=p, mtime=st.st_mtime, size_bytes=st.st_size,
                 sharpness=cached.get("sharpness", 0.0),
@@ -714,7 +828,7 @@ def scan_folder(
             )
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
             return fr
-        scored_result = score_frame(p)
+        scored_result = score_frame(p, focal_length_mm=focal_map.get(p.name))
         if isinstance(scored_result, tuple):
             fr, small_img = scored_result
             small_img.save(thumb_path, quality=85)
@@ -1255,6 +1369,14 @@ def write_index(root: Path, scan_results: list) -> Optional[Path]:
     """Write a top-level index page linking to every per-folder report
     found under root, when there's more than one. Returns the index path,
     or None if there was nothing (0 or 1 folder with raw files) to index."""
+    # discover_shoot_folders()/scan_folder() both resolve their root before
+    # walking, so every r.html_path/r.folder below is already a resolved
+    # path -- resolve here too, or a caller that passes an unresolved
+    # junction/symlink root (e.g. gui.py's ScanWorker, which keeps the raw
+    # folder the user picked) makes os.path.relpath()/Path.relative_to()
+    # below raise ValueError the moment the resolved target happens to be
+    # on a different drive letter than the unresolved junction mount point.
+    root = root.resolve()
     with_sets = [r for r in scan_results if r.n_raw > 0]
     if len(with_sets) < 2:
         return None

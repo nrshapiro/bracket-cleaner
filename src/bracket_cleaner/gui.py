@@ -374,7 +374,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
         self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
-        self._scan_root = folder
+        # Resolve here the same way core.py resolves it internally (discover_shoot_folders
+        # / scan_folder both call root.resolve()). If `folder` is a junction/symlink, every
+        # html_path/index_path the scan produces is rooted at the resolved real target, not
+        # the junction path -- storing the raw, unresolved folder here made open_report()'s
+        # path.relative_to(self._scan_root) raise an uncaught ValueError (junction not an
+        # ancestor of the resolved path), which crashed the app with no visible traceback.
+        self._scan_root = folder.resolve()
         self._start_busy()
 
         self.thread = QThread()
@@ -450,7 +456,17 @@ class MainWindow(QMainWindow):
                 webbrowser.open(path.as_uri())
                 return
 
-        rel = path.relative_to(root).as_posix()
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            # Belt-and-suspenders: path should always be under root once both
+            # are resolved consistently, but if some other edge case (a
+            # network-mapped drive letter, a case mismatch, etc.) ever slips
+            # through, fall back to a plain file:// open instead of letting
+            # an unhandled exception from a button-click slot take the whole
+            # app down with no visible error.
+            webbrowser.open(path.as_uri())
+            return
         webbrowser.open(f"http://127.0.0.1:{self._server_port}/{rel}")
 
     def closeEvent(self, event):

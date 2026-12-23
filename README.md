@@ -114,6 +114,17 @@ a budget (default 5%, adjustable in the GUI or via `--recoverable-clip`)
 simply avoiding all clipping. If every frame in a set exceeds the
 budget, it falls back to whichever frame clips least.
 
+When two or more frames land within a few gray levels of that best
+exposure, the **sharpest** of those near-tied frames is kept, rather
+than the literal brightest one, so a frame with slight camera shake or
+a focus miss doesn't win purely for being marginally brighter. This
+only breaks ties among closely-exposed frames — it never overrides a
+real exposure difference, since a genuinely darker frame reads as
+"less sharp" by this measure anyway and sharpness-across-a-real-gap
+would make the wrong kind of comparison. This matters most for
+same-exposure safety/focus bracket sets (see below), where exposure
+alone gives almost no signal to pick from.
+
 A set is flagged **"high dynamic range — consider a manual HDR merge"**
 when the keeper had to sit well below the set's brightest frame to stay
 under budget: real highlight detail likely exists above it that no
@@ -202,10 +213,21 @@ look like a plausible bracket ramp.
 A real AEB bracket is never shot mid-zoom, so a change in focal length
 between adjacent frames splits a group the same way a camera or
 orientation change does. Focal length is read straight from the file's
-EXIF block (not through a full raw-sensor decode), and a frame whose
-focal length can't be read is never treated as "different" from its
-neighbors — this check only ever acts when both frames' values are
-actually known.
+EXIF block (not through a full raw-sensor decode) using the `exiftool`
+executable — confirmed against real Fuji RAF files to correctly read
+focal length where it matters (an earlier version used the `exifread`
+Python library, which turned out unable to parse RAF files at all). A
+frame whose focal length can't be read is never treated as "different"
+from its neighbors — this check only ever acts when both frames' values
+are actually known.
+
+The Windows `.exe` builds bundle `exiftool` automatically — nothing to
+install. Running from source (or the test suite) needs `exiftool` on
+your PATH separately: `apt install libimage-exiftool-perl` on Linux,
+`brew install exiftool` on macOS, or the Windows download from
+[exiftool.org](https://exiftool.org/) otherwise. Without it, focal-length
+grouping just quietly does nothing (every frame's focal length reads as
+unknown) rather than erroring.
 
 ### Rescans reuse unchanged scores, and run on multiple files at once
 
