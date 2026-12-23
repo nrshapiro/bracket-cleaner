@@ -46,8 +46,12 @@ class ScanWorker(QObject):
                  holding_folder: str = core.DEFAULT_HOLDING_FOLDER,
                  tiebreak_close_groups: bool = False,
                  split_on_content_hash: bool = False,
-                 flag_content_hash_mismatch: bool = False, archive_pairs=()):
+                 flag_content_hash_mismatch: bool = False, archive_pairs=(),
+                 apply_after: bool = False):
         super().__init__()
+        self.apply_after = apply_after
+        self.apply_results = []
+        self.log_path = None
         self.archive_pairs = archive_pairs
         self.folder = folder
         self.recurse = recurse
@@ -74,12 +78,22 @@ class ScanWorker(QObject):
                     tiebreak_close_groups=self.tiebreak_close_groups,
                     split_on_content_hash=self.split_on_content_hash,
                     flag_content_hash_mismatch=self.flag_content_hash_mismatch,
+                    hold_doubtful=self.apply_after,
                 )
                 if r.skipped:
                     skipped_count += 1
                 elif r.n_raw:
                     results.append(r)
             index_path = core.write_index(self.folder, results) if results else None
+            # Move only after every folder has scanned cleanly.
+            if self.apply_after and results:
+                for r in results:
+                    applied = core.apply_folder(
+                        r.folder, self.holding_folder, progress_cb=self.progress.emit,
+                        archive_pairs=self.archive_pairs)
+                    if applied is not None:
+                        self.apply_results.append(applied)
+                self.log_path = core.write_apply_log_csv(self.folder, self.apply_results)
             self.finished.emit(results, index_path, skipped_count)
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -259,7 +273,13 @@ class MainWindow(QMainWindow):
         archive_header.addWidget(add_archive_btn)
 
         self.scan_btn = QPushButton("Scan (build report)")
-        self.scan_btn.clicked.connect(self.start_scan)
+        self.scan_btn.clicked.connect(lambda: self.start_scan(apply_after=False))
+        self.scan_apply_btn = QPushButton("Scan and Apply")
+        self.scan_apply_btn.setToolTip(
+            "Writes the report, then moves the picks without waiting for review. Panorama/burst "
+            "groups and doubtful sets are left in place."
+        )
+        self.scan_apply_btn.clicked.connect(lambda: self.start_scan(apply_after=True))
         self.open_report_btn = QPushButton("Open Report")
         self.open_report_btn.setEnabled(False)
         self.open_report_btn.clicked.connect(self.open_report)
@@ -287,6 +307,7 @@ class MainWindow(QMainWindow):
 
         run_row = QHBoxLayout()
         run_row.addWidget(self.scan_btn)
+        run_row.addWidget(self.scan_apply_btn)
         run_row.addWidget(self.open_report_btn)
         run_row.addWidget(self.apply_btn)
         run_row.addWidget(self.open_log_btn)
@@ -405,6 +426,7 @@ class MainWindow(QMainWindow):
     def _start_busy(self):
         self.log.clear()
         self.scan_btn.setEnabled(False)
+        self.scan_apply_btn.setEnabled(False)
         self.apply_btn.setEnabled(False)
         self.open_report_btn.setEnabled(False)
         self.cleanup_btn.setEnabled(False)
@@ -412,10 +434,11 @@ class MainWindow(QMainWindow):
 
     def _end_busy(self):
         self.scan_btn.setEnabled(True)
+        self.scan_apply_btn.setEnabled(True)
         self.cleanup_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
 
-    def start_scan(self):
+    def start_scan(self, apply_after: bool = False):
         folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
         if not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
@@ -435,7 +458,8 @@ class MainWindow(QMainWindow):
 
         self.thread = QThread()
         self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content,
-                                 archive_pairs=pairs)
+                                 archive_pairs=pairs,
+                                 apply_after=apply_after)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -482,7 +506,21 @@ class MainWindow(QMainWindow):
             self.log.append(
                 f"{n_close} close-exposure set(s) tie-broken -- verify these in the report before applying."
             )
-        self.log.append("\nReview the report, then click Apply Moves when you're happy with the picks.")
+        worker = getattr(self, "worker", None)
+        if not getattr(worker, "apply_after", False):
+            self.log.append("\nReview the report, then click Apply Moves when you're happy with the picks.")
+            return
+        applied = worker.apply_results
+        errors = [e for r in applied for e in r.errors]
+        self.log.append(f"\nMoved {sum(r.moved for r in applied)} file(s).")
+        n_held = sum(1 for r in results for s in r.bracket_sets if s.held)
+        if n_held:
+            self.log.append(f"{n_held} doubtful set(s) left in place -- see Your call in the report.")
+        for p, msg in errors:
+            self.log.append(f"  error: {p}: {msg}")
+        if worker.log_path:
+            self._last_log_path = worker.log_path
+            self.open_log_btn.setVisible(True)
 
     def open_report(self):
         path = self._index_path or self._single_report_path

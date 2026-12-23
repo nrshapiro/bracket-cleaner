@@ -1549,3 +1549,51 @@ def test_recursive_discovery_skips_archive_roots(tmp_path):
 
     assert core.discover_shoot_folders(tmp_path, True, archive_pairs=pairs) == [(tmp_path / "Photos").resolve()]
     assert core.discover_decision_folders(tmp_path, True, archive_pairs=pairs) == []
+
+
+def _scan_hdr_like(folder, monkeypatch, **kwargs):
+    names = ["a.raf", "b.raf", "c.raf"]
+    for n in names:
+        if not (folder / n).exists():
+            touch(folder / n)
+    frames = {
+        n: make_frame(folder / n, mtime=float(i), brightness=b, clip_hi=c)
+        for i, (n, b, c) in enumerate(zip(names, [4.0, 30.0, 120.0], [0.0, 1.0, 40.0]))
+    }
+    monkeypatch.setattr(core, "score_frame", lambda p, focal_length_mm=None: frames[p.name])
+    return core.scan_folder(folder, gap_seconds=6.0, **kwargs)
+
+
+def test_hold_doubtful_keeps_hdr_like_set_and_does_not_stick(tmp_path, monkeypatch):
+    result = _scan_hdr_like(tmp_path, monkeypatch, hold_doubtful=True)
+    assert result.bracket_sets[0].held and result.n_move == 0
+    html = result.html_path.read_text(encoding="utf-8")
+    assert "Your call (1)" in html and "Picked for you (" not in html
+    assert core.apply_folder(tmp_path).moved == 0
+    # An untouched hold is not a decision: a normal scan proposes moves again.
+    again = _scan_hdr_like(tmp_path, monkeypatch)
+    assert not again.bracket_sets[0].held and again.n_move == 2
+
+
+def test_hold_doubtful_respects_an_earlier_review(tmp_path, monkeypatch):
+    _scan_hdr_like(tmp_path, monkeypatch)
+    result = _scan_hdr_like(tmp_path, monkeypatch, hold_doubtful=True)
+    assert not result.bracket_sets[0].held and result.n_move == 2
+
+
+def test_second_apply_is_quiet_about_already_moved_files(tmp_path):
+    _bracket_decisions(tmp_path)
+    assert core.apply_folder(tmp_path).moved == 2
+    again = core.apply_folder(tmp_path)
+    assert again.moved == 0 and not again.errors
+
+
+def test_report_lists_your_call_before_picked_for_you(tmp_path, monkeypatch):
+    names = [f"{g}{i}.raf" for g in ("b", "p") for i in range(3)]
+    values = dict(zip(names, [(0, 4.0), (1, 8.0), (2, 29.0), (100, 70.0), (101, 71.0), (102, 72.0)]))
+    for n in names:
+        touch(tmp_path / n)
+    monkeypatch.setattr(core, "score_frame", lambda p, focal_length_mm=None: make_frame(
+        tmp_path / p.name, mtime=float(values[p.name][0]), brightness=values[p.name][1]))
+    html = core.scan_folder(tmp_path, gap_seconds=6.0).html_path.read_text(encoding="utf-8")
+    assert html.index("Your call (1)") < html.index("Picked for you (1)")

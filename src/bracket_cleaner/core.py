@@ -228,6 +228,22 @@ class BracketSet:
     # is left intact (nothing is excluded or re-grouped), just flagged
     # for you to double-check in the report.
     content_hash_flag: bool = False
+    # Set by a Scan and Apply scan on a doubtful set (see hold_reason):
+    # every frame is "keep" until Neil checks some himself. suggested is
+    # the filename the picker would have kept.
+    held: bool = False
+    suggested: str = ""
+
+
+def hold_reason(bset: BracketSet) -> str:
+    """Why a set should not be moved without review, or "" if it can be."""
+    if bset.needs_merge and not bset.merged_file:
+        return "High dynamic range: you may want the other exposures for a merge."
+    if bset.close_exposure:
+        return "Exposure barely varies: this may be a panorama or burst, not a bracket."
+    if bset.content_hash_flag:
+        return "The frames may show different scenes."
+    return ""
 
 
 @dataclass
@@ -821,6 +837,9 @@ def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
     that one."""
     prev_actions = {}
     for s in previous.get("sets", []):
+        # A held set nobody touched is not a decision -- don't carry it.
+        if s.get("held") and all(f.get("action") == "keep" for f in s.get("frames", [])):
+            continue
         for fr in s.get("frames", []):
             prev_actions[fr["path"]] = fr.get("action")
 
@@ -920,6 +939,7 @@ def scan_folder(
     tiebreak_close_groups: bool = False,
     split_on_content_hash: bool = False,
     flag_content_hash_mismatch: bool = False,
+    hold_doubtful: bool = False,
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
@@ -1104,9 +1124,24 @@ def scan_folder(
     n_overridden = carry_forward_overrides(result, existing) if existing else 0
     n_resolutions_kept = carry_forward_excluded_resolutions(result, existing) if existing else 0
 
+    if hold_doubtful:
+        reviewed = {
+            fr["path"]
+            for s in (existing or {}).get("sets", [])
+            if not (s.get("held") and all(f.get("action") == "keep" for f in s.get("frames", [])))
+            for fr in s.get("frames", [])
+        }
+        for bset in bracket_sets:
+            if hold_reason(bset) and not any(fr.path.name in reviewed for fr in bset.frames):
+                bset.held = True
+                for fr in bset.frames:
+                    if fr.action == "keep":
+                        bset.suggested = fr.path.name
+                    fr.action = "keep"
+
     result.html_path = folder / REPORT_HTML_NAME
     result.json_path = folder / DECISIONS_JSON_NAME
-    build_report(result)
+    build_report(result, applying_now=hold_doubtful)
     if progress_cb:
         excluded_note = f", {len(excluded_bursts)} pano/burst group(s) left alone" if excluded_bursts else ""
         override_note = f", kept {n_overridden} previous override(s)" if n_overridden else ""
@@ -1343,7 +1378,7 @@ REPORT_SCRIPT = """
 """
 
 
-def build_report(result: ScanResult) -> None:
+def build_report(result: ScanResult, applying_now: bool = False) -> None:
     """Write _bracket_report.html and _bracket_decisions.json for one
     already-scanned ScanResult."""
     folder = result.folder
@@ -1374,6 +1409,7 @@ def build_report(result: ScanResult) -> None:
         "skip_folder": False, "frame_cache": {}}
 
     rows_html = []
+    held_html = []
     for bset in sets:
         set_rows = []
         for fr in bset.frames:
@@ -1391,6 +1427,7 @@ def build_report(result: ScanResult) -> None:
             "merged_file": str(bset.merged_file.name) if bset.merged_file else None,
             "needs_manual_hdr_merge": bset.needs_merge,
             "close_exposure": bset.close_exposure,
+            "held": bset.held,
             "frames": set_rows,
         })
 
@@ -1398,6 +1435,10 @@ def build_report(result: ScanResult) -> None:
         for fr in bset.frames:
             border = "#2e7d32" if fr.action == "keep" else "#999"
             label = "KEEP" if fr.action == "keep" else "move \u2192 holding"
+            if bset.held:
+                is_pick = fr.path.name == bset.suggested
+                border = "#2e7d32" if is_pick else "#888"
+                label = "suggested KEEP" if is_pick else "suggested archive"
             checked = "checked" if fr.action == "move" else ""
             orientation_note = (
                 ' &middot; <b style="color:#c9a227">portrait</b>' if fr.orientation == "portrait" else ""
@@ -1454,7 +1495,7 @@ def build_report(result: ScanResult) -> None:
             <button type="button" class="group-all-move" data-set="{bset.index}">Move all in this set</button>
           </div>"""
 
-        rows_html.append(f"""
+        (held_html if bset.held else rows_html).append(f"""
         <div class="bracket-set">
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
           {merged_note}
@@ -1557,6 +1598,27 @@ def build_report(result: ScanResult) -> None:
     }
 
     n_sets = len(sets)
+    n_yours = len(result.excluded_bursts) + len(held_html)
+    n_picked = len(rows_html)
+    your_call_html = ""
+    if n_yours:
+        your_call_html = (
+            f'<h2 class="section">Your call ({n_yours}) &mdash; nothing here moves unless you check it</h2>'
+            + "".join(held_html) + excluded_html
+        )
+    picked_html = ""
+    if n_picked:
+        picked_html = (
+            f'<h2 class="section">Picked for you ({n_picked}) &mdash; checked files are moved on Apply</h2>'
+            + "".join(rows_html)
+        )
+    status_note = (
+        "Scan and Apply: the checked files under Picked for you are moved right after this report "
+        "is written. Unchecking them here does not bring them back. To move something under Your call, "
+        "check it, click Save, then Apply Moves."
+        if applying_now else
+        "Nothing has been moved yet."
+    )
     n_hard = result.n_hard
     n_excluded = len(result.excluded_bursts)
     # Guard against a filename ever containing a literal "</script>",
@@ -1582,6 +1644,7 @@ h1 {{ font-size: 1.4em; }}
 .excluded-note {{ background:#2a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .close-note {{ background:#3a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .content-note {{ background:#2a1a3a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.section {{ border-top:4px solid #80cbc4; padding-top:.8em; margin-top:2em; font-size:1.2em; }}
 .singles {{ background:#1a1a1a; border-radius:8px; padding:1em; color:#999; }}
 .singles ul {{ columns:3; font-size:.85em; }}
 .cb-label {{ display:block; margin-top:.4em; font-size:.8em; cursor:pointer; }}
@@ -1604,7 +1667,7 @@ h1 {{ font-size: 1.4em; }}
   {f" &middot; <b>{n_excluded} time-clustered group(s) left alone ({result.n_panorama_likely} likely panorama, {result.n_burst_likely} likely burst)</b>" if n_excluded else ""}
   {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken — verify these</b>" if result.n_close_exposure else ""}
   <br><br>
-  Nothing has been moved yet. Review below -- uncheck a pick you disagree with, or check a
+  {status_note} Review below -- uncheck a pick you disagree with, or check a
   different frame in its set, then click Save. Or edit <code>{DECISIONS_JSON_NAME}</code> by
   hand if you prefer; either way, nothing changes on disk until you apply.
   <br><br>
@@ -1616,8 +1679,8 @@ h1 {{ font-size: 1.4em; }}
   <div id="live-count"></div>
   <div id="save-status" style="font-size:.85em;color:#999;margin-top:.3em;"></div>
 </div>
-{''.join(rows_html)}
-{excluded_html}
+{your_call_html}
+{picked_html}
 {singles_html}
 </body>
 {report_script}
@@ -1708,6 +1771,8 @@ def _move_frame_to_holding(
     loop, so a real bracket's "move" and an approved excluded-group's
     "move" land in the same place through the same code."""
     if not src.exists():
+        if (holding / src.name).exists():
+            return  # moved by an earlier apply
         result.errors.append((src, "missing, skipped"))
         return
     targets = [src]

@@ -144,3 +144,17 @@ def test_bad_archive_line_stops_before_anything_runs(window, tmp_path, monkeypat
     window.archive_edit.setPlainText("not a full path")
     window.start_scan()
     assert warnings and window.scan_btn.isEnabled()
+
+
+def test_scan_worker_applies_after_scanning_when_asked(qapp, tmp_path, monkeypatch):
+    calls = []
+
+    def fake_scan(folder, *args, **kwargs):
+        calls.append(("scan", kwargs["hold_doubtful"]))
+        return gui.core.ScanResult(folder=folder, n_raw=1)
+
+    monkeypatch.setattr(gui.core, "scan_folder", fake_scan)
+    monkeypatch.setattr(gui.core, "apply_folder", lambda folder, *a, **k: calls.append(("apply",)))
+    monkeypatch.setattr(gui.core, "write_apply_log_csv", lambda *a: None)
+    gui.ScanWorker(tmp_path, False, 6.0, 5.0, apply_after=True).run()
+    assert calls == [("scan", True), ("apply",)]

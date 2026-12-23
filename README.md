@@ -105,6 +105,11 @@ Photos).
    goes into the holding folder; its sidecar files (`.xmp` and others,
    see `SIDECAR_EXTS` in `core.py`) travel with it.
 
+**Scan and Apply** does steps 1 and 3 in one click. The report is still
+written. Panorama/burst groups stay put, and so do doubtful sets (high
+dynamic range, or flagged by the close-exposure or scene options); both are
+listed under "Your call" at the top of the report.
+
 4. **Rescan safely.** Re-running Scan on a folder you've already
    reviewed never throws your work away. A folder whose **"Don't
    process this folder at all"** box was checked and saved is left
