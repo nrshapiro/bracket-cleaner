@@ -330,9 +330,19 @@ reduction, so slow brackets stay together.
 ## Reviewing
 
 Each frame shows shutter speed, aperture and ISO. Click one to fit it to the
-screen, and click again for the full size of the camera's embedded preview. A
-set where a darker frame is over 30% sharper than the pick is listed under
-"Your call".
+screen, and click again for the full size of the camera's embedded preview.
+
+The report has three tabs:
+
+- **Brackets**: confident picks, already ticked "keep". The rest move on Apply.
+- **Your call**: brackets with a doubt (high dynamic range, a darker frame over
+  30% sharper than the pick, mixed scenes). Nothing moves until you choose.
+- **Panos and bursts**: groups that aren't brackets. Nothing moves until you choose.
+
+Tick the frames to keep and the rest of that group moves. With nothing ticked,
+the whole group stays. **Move all** is the only way to move a whole group.
+**Apply Moves** lets you choose which tabs to apply; Scan and Apply applies only
+Brackets.
 
 ## For development
 

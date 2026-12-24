@@ -341,6 +341,7 @@ class ExcludedBurst:
     max_content_hash_distance: int = 0
     index: int = 0
     resolution: str = "leave_alone"   # or "archive_best" -- Neil's explicit call only
+    suggested: str = ""    # the filename the picker would keep
 
 
 @dataclass
@@ -1369,6 +1370,7 @@ def scan_folder(
             excluded_bursts.append(ExcludedBurst(
                 frames=g, spread_ratio=spread_ratio, index=excluded_idx,
                 classification=classification, max_content_hash_distance=max_dist,
+                suggested=keeper.path.name,
             ))
             continue
 
@@ -1389,6 +1391,7 @@ def scan_folder(
         keeper = choose_keeper(g, recoverable_clip_pct)
         for fr in g:
             fr.action = "keep" if fr is keeper else "move"
+        bset.suggested = keeper.path.name
 
         bset.sharper_darker = darker_frame_is_sharper(g, keeper)
         bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
@@ -1412,13 +1415,10 @@ def scan_folder(
     n_overridden = carry_forward_overrides(result, existing) if existing else 0
     n_resolutions_kept = carry_forward_excluded_resolutions(result, existing) if existing else 0
 
-    # A doubtful set is held for review by Scan and Apply; a possibly blurred
-    # pick is held by a plain scan too. A long-exposures-only pass is for
-    # reviewing, so Scan and Apply holds all of it.
+    # A doubtful set is held under "Your call" with nothing marked. A
+    # long-exposures-only pass is for reviewing, so Scan and Apply holds it all.
     def _should_hold(bset):
-        if hold_doubtful:
-            return long_exposures == "only" or bool(hold_reason(bset))
-        return bset.sharper_darker
+        return bool(hold_reason(bset)) or (hold_doubtful and long_exposures == "only")
 
     if any(_should_hold(b) for b in bracket_sets):
         reviewed = {
@@ -1431,8 +1431,6 @@ def scan_folder(
             if _should_hold(bset) and not any(fr.path.name in reviewed for fr in bset.frames):
                 bset.held = True
                 for fr in bset.frames:
-                    if fr.action == "keep":
-                        bset.suggested = fr.path.name
                     fr.action = "keep"
 
     result.html_path = folder / REPORT_HTML_NAME
@@ -1513,80 +1511,120 @@ REPORT_SCRIPT = """
     return bytes + ' B';
   }
 
-  function syncCheckboxesFromDecisions() {
-    const setByIndex = {};
-    decisions.sets.forEach(function (s) { setByIndex[s.set] = s; });
-    document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
-      const bset = setByIndex[parseInt(cb.dataset.set, 10)];
-      const frame = bset && bset.frames.find(function (f) { return f.path === cb.dataset.path; });
-      if (frame) cb.checked = frame.action === 'move';
-    });
-    const burstByIndex = {};
-    (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
-    document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
-      const burst = burstByIndex[parseInt(cb.dataset.burst, 10)];
-      const frame = burst && burst.frames.find(function (f) { return f.path === cb.dataset.path; });
-      if (frame) cb.checked = burst.resolution === 'archive_best' && frame.action === 'move';
-    });
-    syncBurstToggles();
-    const skipCb = document.getElementById('skip-folder-checkbox');
-    if (skipCb) skipCb.checked = !!decisions.skip_folder;
+  const groups = Array.from(document.querySelectorAll('.group'));
+
+  function boxes(group) { return Array.from(group.querySelectorAll('.keep-box')); }
+
+  // Nothing ticked means undecided, so everything stays. Ticked frames stay
+  // and the rest move. "Move all" is the only way to move a whole group.
+  function movedBoxes(group) {
+    const all = boxes(group);
+    if (group.dataset.moveAll) return all;
+    if (!all.some(function (cb) { return cb.checked; })) return [];
+    return all.filter(function (cb) { return !cb.checked; });
   }
 
-  function burstBoxes(burst) {
-    return Array.from(document.querySelectorAll('.burst-frame-checkbox[data-burst="' + burst + '"]'));
-  }
-
-  // The group box is ticked whenever any of its frames is.
-  function syncBurstToggles() {
-    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
-      cb.checked = burstBoxes(cb.dataset.burst).some(function (f) { return f.checked; });
+  function paint(group) {
+    const moved = movedBoxes(group);
+    const all = boxes(group);
+    const undecided = !group.dataset.moveAll && !all.some(function (cb) { return cb.checked; });
+    all.forEach(function (cb) {
+      const frame = cb.closest('.frame');
+      const isMoved = moved.indexOf(cb) !== -1;
+      const suggested = cb.dataset.path === group.dataset.suggested;
+      const label = frame.querySelector('.label');
+      label.textContent = isMoved ? 'move \u2192 holding'
+        : undecided ? (suggested ? 'suggested' : 'stays') : 'KEEP';
+      const color = !isMoved && (!undecided || suggested) ? '#2e7d32' : '#888';
+      label.style.color = color;
+      frame.querySelector('img').style.borderColor = color;
     });
+    group.querySelector('.group-status').textContent = moved.length
+      ? (moved.length === all.length ? 'All ' + all.length : moved.length + ' of ' + all.length) + ' will move.'
+      : 'Nothing here will move.';
   }
 
   function recompute() {
     const skipCb = document.getElementById('skip-folder-checkbox');
     const skipped = skipCb && skipCb.checked;
-    let bytes = 0, count = 0;
-    if (!skipped) {
-      document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
-        if (cb.checked) {
-          bytes += parseInt(cb.dataset.size, 10) || 0;
-          count += 1;
-        }
+    let bytes = 0;
+    const counts = { brackets: 0, your_call: 0, panos: 0 };
+    groups.forEach(function (group) {
+      paint(group);
+      if (skipped) return;
+      movedBoxes(group).forEach(function (cb) {
+        bytes += parseInt(cb.dataset.size, 10) || 0;
+        counts[group.closest('.tab').dataset.tab] += 1;
       });
-      document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
-        if (cb.checked) {
-          bytes += parseInt(cb.dataset.size, 10) || 0;
-          count += 1;
-        }
-      });
-    }
+    });
     const el = document.getElementById('live-count');
     if (el) {
       el.textContent = skipped
         ? 'This whole folder is marked to skip -- nothing will be moved here on Apply.'
-        : count + ' frame(s) currently selected to move \u2192 ~' + humanSize(bytes);
+        : 'Marked to move: Brackets ' + counts.brackets + ', Your call ' + counts.your_call
+          + ', Panos and bursts ' + counts.panos + ' \u2192 ~' + humanSize(bytes);
     }
   }
 
-  document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
-    cb.addEventListener('change', recompute);
-  });
-  document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
-    cb.addEventListener('change', function () {
-      burstBoxes(cb.dataset.burst).forEach(function (f) {
-        f.checked = cb.checked && f.dataset.proposed === 'move';
+  function findRecord(group) {
+    const index = parseInt(group.dataset.index, 10);
+    return group.dataset.kind === 'set'
+      ? decisions.sets.find(function (s) { return s.set === index; })
+      : (decisions.excluded_bursts || []).find(function (b) { return b.burst === index; });
+  }
+
+  function syncCheckboxesFromDecisions() {
+    groups.forEach(function (group) {
+      const record = findRecord(group);
+      if (!record) return;
+      const approved = group.dataset.kind === 'set' || record.resolution === 'archive_best';
+      const action = {};
+      record.frames.forEach(function (f) { action[f.path] = approved ? f.action : 'keep'; });
+      const all = boxes(group);
+      const moving = all.filter(function (cb) { return action[cb.dataset.path] === 'move'; }).length;
+      delete group.dataset.moveAll;
+      if (all.length && moving === all.length) group.dataset.moveAll = '1';
+      all.forEach(function (cb) {
+        cb.checked = moving > 0 && moving < all.length && action[cb.dataset.path] !== 'move';
       });
-      recompute();
     });
-  });
-  document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
-    cb.addEventListener('change', function () {
-      syncBurstToggles();
-      recompute();
+    const skipCb = document.getElementById('skip-folder-checkbox');
+    if (skipCb) skipCb.checked = !!decisions.skip_folder;
+  }
+
+  groups.forEach(function (group) {
+    boxes(group).forEach(function (cb) {
+      cb.addEventListener('change', function () {
+        delete group.dataset.moveAll;
+        recompute();
+      });
     });
+    function button(selector, ticked, moveAll) {
+      group.querySelector(selector).addEventListener('click', function () {
+        delete group.dataset.moveAll;
+        if (moveAll) group.dataset.moveAll = '1';
+        boxes(group).forEach(function (cb) { cb.checked = ticked(cb); });
+        recompute();
+      });
+    }
+    button('.group-all-keep', function () { return true; }, false);
+    button('.group-keep-suggested', function (cb) { return cb.dataset.path === group.dataset.suggested; }, false);
+    button('.group-all-move', function () { return false; }, true);
   });
+
+  function showTab(name) {
+    document.querySelectorAll('.tab').forEach(function (tab) { tab.hidden = tab.dataset.tab !== name; });
+    document.querySelectorAll('.tab-btn').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.tab === name);
+    });
+    try { sessionStorage.setItem('bracketTab', name); } catch (e) {}
+  }
+  document.querySelectorAll('.tab-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () { showTab(btn.dataset.tab); });
+  });
+  let startTab = null;
+  try { startTab = sessionStorage.getItem('bracketTab'); } catch (e) {}
+  showTab(startTab || 'brackets');
 
   // Click a thumbnail to fit it to the screen, click the picture again for
   // full size (scroll to look around). Click outside it, or Esc, to close.
@@ -1626,30 +1664,12 @@ REPORT_SCRIPT = """
   const skipCbInit = document.getElementById('skip-folder-checkbox');
   if (skipCbInit) skipCbInit.addEventListener('change', recompute);
 
-  // Per-group bulk toggle: flips every frame-checkbox within one bracket
-  // set at once, so a whole panorama/burst group can be kept or moved
-  // without clicking each frame individually.
-  document.querySelectorAll('.group-all-keep').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      document.querySelectorAll('.frame-checkbox[data-set="' + btn.dataset.set + '"]').forEach(function (cb) {
-        cb.checked = false;
-      });
-      recompute();
-    });
-  });
-  document.querySelectorAll('.group-all-move').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      document.querySelectorAll('.frame-checkbox[data-set="' + btn.dataset.set + '"]').forEach(function (cb) {
-        cb.checked = true;
-      });
-      recompute();
-    });
-  });
-
   function setStatus(text) {
     const el = document.getElementById('save-status');
     if (el) el.textContent = text;
   }
+
+  syncCheckboxesFromDecisions();
 
   if (serverMode) {
     fetch('/__decisions__?rel=' + encodeURIComponent(rel))
@@ -1668,27 +1688,18 @@ REPORT_SCRIPT = """
   }
 
   async function saveEdits() {
-    const setByIndex = {};
-    decisions.sets.forEach(function (s) { setByIndex[s.set] = s; });
-
-    document.querySelectorAll('.frame-checkbox').forEach(function (cb) {
-      const bset = setByIndex[parseInt(cb.dataset.set, 10)];
-      if (!bset) return;
-      const frame = bset.frames.find(function (f) { return f.path === cb.dataset.path; });
-      if (frame) frame.action = cb.checked ? 'move' : 'keep';
-    });
-    const burstByIndex = {};
-    (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
-    Object.keys(burstByIndex).forEach(function (index) {
-      const burst = burstByIndex[index];
-      const boxes = burstBoxes(index);
-      if (!boxes.length) return;
-      const any = boxes.some(function (cb) { return cb.checked; });
-      burst.resolution = any ? 'archive_best' : 'leave_alone';
-      // With nothing ticked, keep the proposal in the file for next time.
-      boxes.forEach(function (cb) {
-        const frame = burst.frames.find(function (f) { return f.path === cb.dataset.path; });
-        if (frame) frame.action = any ? (cb.checked ? 'move' : 'keep') : cb.dataset.proposed;
+    groups.forEach(function (group) {
+      const record = findRecord(group);
+      if (!record) return;
+      const moved = movedBoxes(group).map(function (cb) { return cb.dataset.path; });
+      if (group.dataset.kind === 'burst') {
+        record.resolution = moved.length ? 'archive_best' : 'leave_alone';
+      }
+      record.frames.forEach(function (f) {
+        // An untouched burst keeps the proposal in the file for next time.
+        f.action = group.dataset.kind === 'burst' && !moved.length
+          ? (f.path === group.dataset.suggested ? 'keep' : 'move')
+          : (moved.indexOf(f.path) !== -1 ? 'move' : 'keep');
       });
     });
     const skipCb = document.getElementById('skip-folder-checkbox');
@@ -1796,6 +1807,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "needs_manual_hdr_merge": bset.needs_merge,
             "close_exposure": bset.close_exposure,
             "held": bset.held,
+            "suggested": bset.suggested,
             "frames": set_rows,
         })
 
@@ -1807,7 +1819,6 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 is_pick = fr.path.name == bset.suggested
                 border = "#2e7d32" if is_pick else "#888"
                 label = "suggested KEEP" if is_pick else "suggested archive"
-            checked = "checked" if fr.action == "move" else ""
             orientation_note = (
                 ' &middot; <b style="color:#c9a227">portrait</b>' if fr.orientation == "portrait" else ""
             )
@@ -1821,10 +1832,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}{orientation_note}
               </div>
               <label class="cb-label">
-                <input type="checkbox" class="frame-checkbox"
-                       data-set="{bset.index}" data-path="{fr.path.name}"
-                       data-size="{fr.size_bytes}" {checked}>
-                move to holding
+                <input type="checkbox" class="keep-box" data-path="{fr.path.name}" data-size="{fr.size_bytes}">
+                keep
               </label>
             </div>"""
 
@@ -1863,15 +1872,19 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             'alone. Double-check before applying.</div>'
             if bset.content_hash_flag else ""
         )
-        group_toggle = f"""
+        reason = hold_reason(bset) if bset.held else ""
+        reason_note = f'<div class="excluded-note">{reason}</div>' if reason else ""
+        group_toggle = """
           <div class="group-toggle">
-            <button type="button" class="group-all-keep" data-set="{bset.index}">Keep all in this set</button>
-            <button type="button" class="group-all-move" data-set="{bset.index}">Move all in this set</button>
+            <button type="button" class="group-all-keep">Keep all</button>
+            <button type="button" class="group-keep-suggested">Keep suggested</button>
+            <button type="button" class="group-all-move">Move all</button>
           </div>"""
 
         (held_html if bset.held else rows_html).append(f"""
-        <div class="bracket-set">
+        <div class="bracket-set group" data-kind="set" data-index="{bset.index}" data-suggested="{bset.suggested}">
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
+          {reason_note}
           {merged_note}
           {hard_note}
           {sharp_note}
@@ -1880,6 +1893,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
           {blur_note}
           {group_toggle}
           <div class="frames">{thumbs_html}</div>
+          <div class="group-status"></div>
         </div>""")
 
     singles_html = ""
@@ -1895,11 +1909,10 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
     if result.excluded_bursts:
         burst_blocks = []
         for burst in result.excluded_bursts:
-            move_bytes = sum(fr.size_bytes for fr in burst.frames if fr.action == "move")
-            move_count = sum(1 for fr in burst.frames if fr.action == "move")
             decisions["excluded_bursts"].append({
                 "burst": burst.index,
                 "resolution": burst.resolution,
+                "suggested": burst.suggested,
                 "spread_ratio": round(burst.spread_ratio, 2),
                 "classification": burst.classification,
                 "max_content_hash_distance": burst.max_content_hash_distance,
@@ -1916,10 +1929,9 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             })
             thumbs_html = ""
             for fr in burst.frames:
-                is_keeper = fr.action == "keep"
+                is_keeper = fr.path.name == burst.suggested
                 border = "#2e7d32" if is_keeper else "#888"
-                label = "proposed KEEP" if is_keeper else "proposed archive"
-                box = "checked" if burst.resolution == "archive_best" and fr.action == "move" else ""
+                label = "suggested" if is_keeper else "stays"
                 thumbs_html += f"""
                 <div class="frame">
                   <img src="{fr.thumb_rel}" data-large="{fr.large_rel}" style="border:4px solid {border}">
@@ -1930,10 +1942,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                     brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
                   </div>
                   <label class="cb-label">
-                    <input type="checkbox" class="burst-frame-checkbox"
-                           data-burst="{burst.index}" data-path="{fr.path.name}"
-                           data-size="{fr.size_bytes}" data-proposed="{fr.action}" {box}>
-                    move to holding
+                    <input type="checkbox" class="keep-box" data-path="{fr.path.name}" data-size="{fr.size_bytes}">
+                    keep
                   </label>
                 </div>"""
             classification_label = {
@@ -1943,27 +1953,24 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                                 'content stays similar across the set',
                 "unknown": '<b>could not classify</b> (not enough readable frames)',
             }[burst.classification]
-            checked = "checked" if burst.resolution == "archive_best" else ""
             burst_blocks.append(f"""
-            <div class="bracket-set">
+            <div class="bracket-set group" data-kind="burst" data-index="{burst.index}" data-suggested="{burst.suggested}">
               <h3>{len(burst.frames)} frames shot close together, not a bracket
                 ({burst.spread_ratio:.2f}&times; spread)</h3>
               <div class="excluded-note">Grouped by timing, but this isn\u2019t a confident exposure bracket \u2014
-                probably a panorama sweep or a same-framing safety burst. A keeper is proposed above
-                (green border) the same way a real bracket's would be, but <b>nothing moves unless you
-                say so</b> for this specific group.<br>
+                probably a panorama sweep or a same-framing safety burst. A keeper is suggested
+                (green border), but <b>nothing moves unless you say so</b>.<br>
                 {classification_label} (max scene-content difference in this group:
                 {burst.max_content_hash_distance}/64 bits). This classification is
                 <b>not reliable yet</b> (it called a known real panorama "burst_likely" on first check)
                 -- use it as a hint, not an answer; judge by the thumbnails yourself.</div>
-              <label class="cb-label" style="font-size:.95em;">
-                <input type="checkbox" class="burst-resolution-checkbox"
-                       data-burst="{burst.index}" {checked}>
-                Accept the proposal: archive the other {move_count} file(s), ~{human_size(move_bytes)}
-              </label>
-              <div class="excluded-note">Or tick frames below to make your own choice.
-                With nothing ticked, every frame here stays.</div>
+              <div class="group-toggle">
+                <button type="button" class="group-all-keep">Keep all</button>
+                <button type="button" class="group-keep-suggested">Keep suggested</button>
+                <button type="button" class="group-all-move">Move all</button>
+              </div>
               <div class="frames">{thumbs_html}</div>
+              <div class="group-status"></div>
             </div>""")
         excluded_html = "".join(burst_blocks)
 
@@ -1995,24 +2002,28 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
     }
 
     n_sets = len(sets)
-    n_yours = len(result.excluded_bursts) + len(held_html)
-    n_picked = len(rows_html)
-    your_call_html = ""
-    if n_yours:
-        your_call_html = (
-            f'<h2 class="section">Your call ({n_yours}) &mdash; nothing here moves unless you check it</h2>'
-            + "".join(held_html) + excluded_html
-        )
-    picked_html = ""
-    if n_picked:
-        picked_html = (
-            f'<h2 class="section">Picked for you ({n_picked}) &mdash; checked files are moved on Apply</h2>'
-            + "".join(rows_html)
-        )
+    def _tab(name, note, body):
+        empty = "<p>Nothing in this tab.</p>" if not body else ""
+        return f'<div class="tab" data-tab="{name}"><p>{note}</p>{empty}{body}</div>'
+
+    n_excluded_groups = len(result.excluded_bursts)
+    tabs_html = (
+        '<div class="tabs">'
+        f'<button type="button" class="tab-btn" data-tab="brackets">Brackets ({len(rows_html)})</button>'
+        f'<button type="button" class="tab-btn" data-tab="your_call">Your call ({len(held_html)})</button>'
+        f'<button type="button" class="tab-btn" data-tab="panos">Panos and bursts ({n_excluded_groups})</button>'
+        '</div>'
+        + _tab("brackets", "The pick is ticked. The rest of each set moves on Apply.",
+               "".join(rows_html))
+        + _tab("your_call", "Nothing moves until you tick what to keep, or press a button.",
+               "".join(held_html))
+        + _tab("panos", "Not brackets. Nothing moves until you tick what to keep, or press a button.",
+               excluded_html)
+    )
     status_note = (
-        "Scan and Apply: the checked files under Picked for you are moved right after this report "
-        "is written. Unchecking them here does not bring them back. To move something under Your call, "
-        "check it, click Save, then Apply Moves."
+        "Scan and Apply: the Brackets picks are applied right after this report is written, and "
+        "changing them here does not bring files back. For the other tabs, mark what you want, "
+        "click Save, then Apply Moves."
         if applying_now else
         "Nothing has been moved yet."
     )
@@ -2049,6 +2060,11 @@ h1 {{ font-size: 1.4em; }}
 .group-toggle button {{ margin-right:.6em; padding:.3em .8em; font-size:.85em; cursor:pointer;
   background:#333; color:#eee; border:1px solid #555; border-radius:5px; }}
 .group-toggle button:hover {{ background:#444; }}
+.group-status {{ margin-top:.6em; font-size:.9em; color:#9ccc65; }}
+.tabs {{ position:sticky; top:0; background:#111; padding:.6em 0; border-bottom:3px solid #80cbc4; z-index:5; }}
+.tab-btn {{ margin-right:.6em; padding:.5em 1.2em; font-size:1em; cursor:pointer; background:#222; color:#eee;
+  border:1px solid #555; border-radius:6px; }}
+.tab-btn.active {{ background:#80cbc4; color:#111; font-weight:bold; }}
 #save-edits-btn {{ margin-top:.6em; padding:.5em 1.2em; font-size:1em; cursor:pointer;
   background:#2e7d32; color:#fff; border:none; border-radius:6px; }}
 #save-edits-btn:hover {{ background:#388e3c; }}
@@ -2064,8 +2080,8 @@ h1 {{ font-size: 1.4em; }}
   {f" &middot; <b>{n_excluded} time-clustered group(s) left alone ({result.n_panorama_likely} likely panorama, {result.n_burst_likely} likely burst)</b>" if n_excluded else ""}
   {f" &middot; <b>{result.n_close_exposure} close-exposure set(s) tie-broken — verify these</b>" if result.n_close_exposure else ""}
   <br><br>
-  {status_note} Review below -- uncheck a pick you disagree with, or check a
-  different frame in its set, then click Save. Or edit <code>{DECISIONS_JSON_NAME}</code> by
+  {status_note} Tick "keep" on the frames you want; the others in that group move.
+  With nothing ticked, the whole group stays. Then click Save. Or edit <code>{DECISIONS_JSON_NAME}</code> by
   hand if you prefer; either way, nothing changes on disk until you apply.
   <br><br>
   <label class="cb-label" style="font-size:.95em;">
@@ -2076,8 +2092,7 @@ h1 {{ font-size: 1.4em; }}
   <div id="live-count"></div>
   <div id="save-status" style="font-size:.85em;color:#999;margin-top:.3em;"></div>
 </div>
-{your_call_html}
-{picked_html}
+{tabs_html}
 {singles_html}
 </body>
 {report_script}
@@ -2201,11 +2216,45 @@ def _move_frame_to_holding(
             result.errors.append((t, str(e)))
 
 
+# The report's three tabs, as Apply Moves can choose between them.
+APPLY_PARTS = ("brackets", "your_call", "panos")
+
+
+def _marked_frames(decisions: dict):
+    """(tab, frame) for every frame a decisions file marks to move."""
+    if decisions.get("skip_folder"):
+        return
+    for bset in decisions.get("sets", []):
+        for fr in bset["frames"]:
+            if fr["action"] == "move":
+                yield ("your_call" if bset.get("held") else "brackets"), fr
+    # Panorama/burst groups move only once approved; "leave_alone" (the
+    # default) is skipped whatever its frames' "action" says.
+    for burst in decisions.get("excluded_bursts", []):
+        if burst.get("resolution") == "archive_best":
+            for fr in burst.get("frames", []):
+                if fr.get("action") == "move":
+                    yield "panos", fr
+
+
+def count_marked(folders) -> dict:
+    """How many files still on disk each tab has marked to move."""
+    counts = dict.fromkeys(APPLY_PARTS, 0)
+    for folder in folders:
+        path = Path(folder) / DECISIONS_JSON_NAME
+        if path.exists():
+            for part, fr in _marked_frames(json.loads(path.read_text(encoding="utf-8"))):
+                if (Path(folder) / fr["path"]).exists():
+                    counts[part] += 1
+    return counts
+
+
 def apply_folder(
     folder: Path,
     holding_name: str = DEFAULT_HOLDING_FOLDER,
     progress_cb: ProgressCB = None,
     archive_pairs=(),
+    parts=APPLY_PARTS,
 ) -> Optional[ApplyResult]:
     """Apply one folder's _bracket_decisions.json. Returns None if that
     folder has no decisions file (nothing to apply there)."""
@@ -2228,22 +2277,8 @@ def apply_folder(
     if archive_pairs and holding == folder / holding_name and progress_cb:
         progress_cb(f"{folder}: not under any listed photo folder -- using {holding_name} inside it")
 
-    for bset in decisions["sets"]:
-        for fr in bset["frames"]:
-            if fr["action"] != "move":
-                continue
-            _move_frame_to_holding(folder / fr["path"], holding, result, progress_cb)
-
-    # excluded_bursts (panorama/burst-shaped groups left out of bracket
-    # detection) are untouched unless Neil explicitly approved this
-    # specific group -- "leave_alone" (the default a fresh scan always
-    # sets) is skipped entirely here, whatever any frame's "action" says.
-    for burst in decisions.get("excluded_bursts", []):
-        if burst.get("resolution") != "archive_best":
-            continue
-        for fr in burst.get("frames", []):
-            if fr.get("action") != "move":
-                continue
+    for part, fr in _marked_frames(decisions):
+        if part in parts:
             _move_frame_to_holding(folder / fr["path"], holding, result, progress_cb)
 
     if result.moved:

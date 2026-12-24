@@ -19,7 +19,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QTextEdit, QVBoxLayout, QWidget,
 )
@@ -96,7 +96,7 @@ class ScanWorker(QObject):
                 for r in results:
                     applied = core.apply_folder(
                         r.folder, self.holding_folder, progress_cb=self.progress.emit,
-                        archive_pairs=self.archive_pairs)
+                        archive_pairs=self.archive_pairs, parts=("brackets",))
                     if applied is not None:
                         self.apply_results.append(applied)
                 self.log_path = core.write_apply_log_csv(self.folder, self.apply_results)
@@ -147,8 +147,10 @@ class ApplyWorker(QObject):
     finished = pyqtSignal(list, object)   # list[core.ApplyResult], log_path or None
     failed = pyqtSignal(str)
 
-    def __init__(self, folder: Path, recurse: bool, holding_folder: str, archive_pairs=()):
+    def __init__(self, folder: Path, recurse: bool, holding_folder: str, archive_pairs=(),
+                 parts=core.APPLY_PARTS):
         super().__init__()
+        self.parts = parts
         self.archive_pairs = archive_pairs
         self.folder = folder
         self.recurse = recurse
@@ -165,13 +167,40 @@ class ApplyWorker(QObject):
             results = []
             for f in decision_folders:
                 r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit,
-                                      archive_pairs=self.archive_pairs)
+                                      archive_pairs=self.archive_pairs, parts=self.parts)
                 if r is not None:
                     results.append(r)
             log_path = core.write_apply_log_csv(self.folder, results)
             self.finished.emit(results, log_path)
         except Exception:
             self.failed.emit(traceback.format_exc())
+
+
+class ApplyDialog(QDialog):
+    """Confirms Apply Moves, with a tick box for each tab of the report."""
+    LABELS = {"brackets": "Brackets", "your_call": "Your call", "panos": "Panos and bursts"}
+
+    def __init__(self, counts: dict, where: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Apply Moves")
+        layout = QVBoxLayout(self)
+        text = QLabel(f"Move the files marked in these tabs into {where}.\nUnticked tabs keep their marks.")
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        self.boxes = {}
+        for part in core.APPLY_PARTS:
+            box = QCheckBox(f"{self.LABELS[part]}: {counts[part]} file(s)")
+            box.setChecked(counts[part] > 0)
+            box.setEnabled(counts[part] > 0)
+            layout.addWidget(box)
+            self.boxes[part] = box
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def parts(self) -> tuple:
+        return tuple(p for p, box in self.boxes.items() if box.isChecked())
 
 
 class MainWindow(QMainWindow):
@@ -618,12 +647,13 @@ class MainWindow(QMainWindow):
             listed = "\n".join(f"{p} -> {a}" for p, a in pairs)
             where = f"these archive folders:\n\n{listed}\n\n(anything not listed goes to {where})\n\n"
 
-        reply = QMessageBox.question(
-            self, "Apply Moves",
-            "This moves every frame marked \"move\" in the report(s) into "
-            f"{where}. Make sure you've reviewed the report first. Continue?",
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        counts = core.count_marked(core.discover_decision_folders(folder, recurse, holding, pairs))
+        if not any(counts.values()):
+            QMessageBox.information(self, "Apply Moves", "Nothing is marked to move. Scan first, or "
+                                    "save your picks in the report.")
+            return
+        dialog = ApplyDialog(counts, where, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.parts():
             return
 
         self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
@@ -631,7 +661,7 @@ class MainWindow(QMainWindow):
         self.apply_btn.setEnabled(False)
 
         self.thread = QThread()
-        self.worker = ApplyWorker(folder, recurse, holding, archive_pairs=pairs)
+        self.worker = ApplyWorker(folder, recurse, holding, archive_pairs=pairs, parts=dialog.parts())
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)

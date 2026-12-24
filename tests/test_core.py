@@ -565,8 +565,8 @@ def test_tiebreak_close_groups_on_picks_a_keeper(tmp_path, monkeypatch):
     assert len(result.bracket_sets) == 1
     bset = result.bracket_sets[0]
     assert bset.close_exposure is True
-    assert result.n_move == 2
-    assert result.n_keep == 1
+    assert bset.held and bset.suggested    # doubtful, so it waits under Your call
+    assert result.n_move == 0
 
 
 def test_is_merge_output_detects_chained_hdr_pano_suffix():
@@ -669,7 +669,7 @@ def test_scan_result_move_bytes_sums_only_moved_frames(tmp_path, monkeypatch):
 
 def test_build_report_includes_checkboxes_and_round_trippable_decisions(tmp_path, monkeypatch):
     """The report's per-frame checkboxes default to the tool's own pick
-    (checked for "move", unchecked for "keep"), carry the right
+    (ticked by the page's script from the embedded decisions), carry the right
     data-size, and the embedded decisions JSON is exactly what's on
     disk -- so a browser-side edit of the checkboxes starts from the
     same data apply_folder() will eventually read."""
@@ -692,9 +692,9 @@ def test_build_report_includes_checkboxes_and_round_trippable_decisions(tmp_path
     result = core.scan_folder(folder, gap_seconds=6.0)
 
     html = result.html_path.read_text(encoding="utf-8")
-    assert 'class="frame-checkbox"' in html
-    assert 'data-path="f0.raf"' in html and 'data-size="10000000" checked' in html
-    assert 'data-path="f2.raf"' in html and 'data-size="12000000" >' in html  # keeper: unchecked
+    assert html.count('type="checkbox" class="keep-box"') == 3
+    assert 'data-path="f0.raf" data-size="10000000"' in html
+    assert 'data-suggested="f2.raf"' in html
     assert 'id="save-edits-btn"' in html
     assert 'id="decisions-data"' in html
 
@@ -1140,8 +1140,8 @@ def test_build_report_includes_group_toggle_buttons(tmp_path, monkeypatch):
     result = core.scan_folder(folder, gap_seconds=6.0)
 
     html = result.html_path.read_text(encoding="utf-8")
-    assert 'class="group-all-keep" data-set="1"' in html
-    assert 'class="group-all-move" data-set="1"' in html
+    for name in ("group-all-keep", "group-keep-suggested", "group-all-move"):
+        assert f'class="{name}"' in html
 
 
 def test_write_index_links_each_folders_report(tmp_path):
@@ -1575,15 +1575,19 @@ def test_hold_doubtful_keeps_hdr_like_set_and_does_not_stick(tmp_path, monkeypat
     result = _scan_hdr_like(tmp_path, monkeypatch, hold_doubtful=True)
     assert result.bracket_sets[0].held and result.n_move == 0
     html = result.html_path.read_text(encoding="utf-8")
-    assert "Your call (1)" in html and "Picked for you (" not in html
+    assert "Your call (1)" in html and "Brackets (0)" in html
     assert core.apply_folder(tmp_path).moved == 0
-    # An untouched hold is not a decision: a normal scan proposes moves again.
+    # An untouched hold is not a decision: it is still waiting after a rescan.
     again = _scan_hdr_like(tmp_path, monkeypatch)
-    assert not again.bracket_sets[0].held and again.n_move == 2
+    assert again.bracket_sets[0].held and again.n_move == 0
 
 
 def test_hold_doubtful_respects_an_earlier_review(tmp_path, monkeypatch):
-    _scan_hdr_like(tmp_path, monkeypatch)
+    first = _scan_hdr_like(tmp_path, monkeypatch)
+    saved = json.loads(first.json_path.read_text(encoding="utf-8"))
+    for fr in saved["sets"][0]["frames"]:
+        fr["action"] = "keep" if fr["path"] == saved["sets"][0]["suggested"] else "move"
+    first.json_path.write_text(json.dumps(saved), encoding="utf-8")
     result = _scan_hdr_like(tmp_path, monkeypatch, hold_doubtful=True)
     assert not result.bracket_sets[0].held and result.n_move == 2
 
@@ -1595,7 +1599,7 @@ def test_second_apply_is_quiet_about_already_moved_files(tmp_path):
     assert again.moved == 0 and not again.errors
 
 
-def test_report_lists_your_call_before_picked_for_you(tmp_path, monkeypatch):
+def test_report_lists_your_call_in_its_own_tab(tmp_path, monkeypatch):
     names = [f"{g}{i}.raf" for g in ("b", "p") for i in range(3)]
     values = dict(zip(names, [(0, 4.0), (1, 8.0), (2, 29.0), (100, 70.0), (101, 71.0), (102, 72.0)]))
     for n in names:
@@ -1603,7 +1607,8 @@ def test_report_lists_your_call_before_picked_for_you(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "score_frame", lambda p, focal_length_mm=None: make_frame(
         tmp_path / p.name, mtime=float(values[p.name][0]), brightness=values[p.name][1]))
     html = core.scan_folder(tmp_path, gap_seconds=6.0).html_path.read_text(encoding="utf-8")
-    assert html.index("Your call (1)") < html.index("Picked for you (1)")
+    for label in ("Brackets (1)", "Your call (0)", "Panos and bursts (1)"):
+        assert label in html
 
 
 def test_thumbnails_are_not_saved_with_an_image_extension(tmp_path, monkeypatch):
@@ -1758,7 +1763,7 @@ def test_report_gives_each_burst_frame_its_own_box_and_numbers(tmp_path):
     result.json_path = tmp_path / core.DECISIONS_JSON_NAME
     core.build_report(result)
     html = result.html_path.read_text(encoding="utf-8")
-    assert html.count('type="checkbox" class="burst-frame-checkbox"') == 2
+    assert html.count('type="checkbox" class="keep-box"') == 2
     assert "sharpness 101" in html and "clip-lo" in html
 
 
@@ -1927,3 +1932,23 @@ def test_rescan_keeps_the_large_preview(tmp_path, monkeypatch):
     large.unlink()
     core.scan_folder(tmp_path)
     assert len(calls) == 2 and large.exists()
+
+
+def test_apply_and_count_by_tab(tmp_path):
+    def rows(*names):
+        for n in names:
+            touch(tmp_path / n)
+        return [{"path": n, "action": "move"} for n in names]
+
+    (tmp_path / core.DECISIONS_JSON_NAME).write_text(json.dumps({
+        "sets": [{"set": 1, "held": False, "frames": rows("a.raf")},
+                 {"set": 2, "held": True, "frames": rows("b.raf", "c.raf")}],
+        "excluded_bursts": [{"burst": 1, "resolution": "archive_best", "frames": rows("d.raf")},
+                            {"burst": 2, "resolution": "leave_alone", "frames": rows("e.raf")}],
+    }), encoding="utf-8")
+    assert core.count_marked([tmp_path]) == {"brackets": 1, "your_call": 2, "panos": 1}
+    assert core.apply_folder(tmp_path, parts=("your_call",)).moved == 2
+    assert (tmp_path / "a.raf").exists() and (tmp_path / "d.raf").exists()
+    assert core.count_marked([tmp_path]) == {"brackets": 1, "your_call": 0, "panos": 1}
+    assert core.apply_folder(tmp_path).moved == 2
+    assert (tmp_path / "e.raf").exists()
