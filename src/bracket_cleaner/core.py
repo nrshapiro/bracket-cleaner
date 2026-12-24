@@ -604,6 +604,16 @@ def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
     return result
 
 
+def _exif_number(v) -> Optional[float]:
+    """A number from exiftool's JSON. It puts quotes around one with more than
+    16 decimal places (a 1/108 s shutter time, say), so text counts too."""
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
 def _run_exiftool(exe: str, paths: list[Path]) -> dict[str, dict]:
     result: dict[str, dict] = {}
     argfile_path = None
@@ -632,8 +642,7 @@ def _run_exiftool(exe: str, paths: list[Path]) -> dict[str, dict]:
             values = {}
             for key, tag in (("focal_length_mm", "FocalLength"), ("exposure_time", "ExposureTime"),
                              ("f_number", "FNumber"), ("iso", "ISO")):
-                v = entry.get(tag)
-                values[key] = float(v) if isinstance(v, (int, float)) else None
+                values[key] = _exif_number(entry.get(tag))
             values["capture_time"] = parse_capture_time(
                 entry.get("DateTimeOriginal"), entry.get("SubSecTimeOriginal"))
             result[Path(src).name] = values

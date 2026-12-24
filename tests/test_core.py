@@ -1962,3 +1962,13 @@ def test_history_keeps_newest_first_and_both_dates():
     assert [e["path"] for e in h] == ["A", "B"]
     assert history.describe(h[0]) == "scanned 2026-12-20, applied 2026-12-22"
     assert [e["path"] for e in history.remove(h, "A")] == ["B"]
+
+
+def test_quoted_exif_numbers_are_still_read(tmp_path, monkeypatch):
+    # exiftool quotes numbers with more than 16 decimals, e.g. 1/108 s.
+    out = json.dumps([{"SourceFile": "a.crw", "ExposureTime": "0.00929068058595875",
+                       "FNumber": 8, "ISO": 100, "FocalLength": "undef"}])
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: type("P", (), {"stdout": out})())
+    values = core._run_exiftool("exiftool", [tmp_path / "a.crw"])["a.crw"]
+    assert values["exposure_time"] == pytest.approx(1 / 107.6, rel=0.01)
+    assert values["f_number"] == 8 and values["focal_length_mm"] is None
