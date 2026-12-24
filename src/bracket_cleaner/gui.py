@@ -47,8 +47,10 @@ class ScanWorker(QObject):
                  tiebreak_close_groups: bool = False,
                  split_on_content_hash: bool = False,
                  flag_content_hash_mismatch: bool = False, archive_pairs=(),
-                 apply_after: bool = False):
+                 apply_after: bool = False,
+                 skip_slower_than: float = core.DEFAULT_SKIP_SLOWER_THAN):
         super().__init__()
+        self.skip_slower_than = skip_slower_than
         self.apply_after = apply_after
         self.apply_results = []
         self.log_path = None
@@ -79,6 +81,7 @@ class ScanWorker(QObject):
                     split_on_content_hash=self.split_on_content_hash,
                     flag_content_hash_mismatch=self.flag_content_hash_mismatch,
                     hold_doubtful=self.apply_after,
+                    skip_slower_than=self.skip_slower_than,
                 )
                 if r.skipped:
                     skipped_count += 1
@@ -317,6 +320,22 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 0)  # indeterminate while running
         self.progress_bar.setVisible(False)
 
+        self.slow_spin = QDoubleSpinBox()
+        self.slow_spin.setRange(0.0, 60.0)
+        self.slow_spin.setSingleStep(0.25)
+        self.slow_spin.setDecimals(2)
+        self.slow_spin.setSuffix(" s")
+        self.slow_spin.setSpecialValueText("Off")
+        self.slow_spin.setValue(float(last.get("skip_slower_than", core.DEFAULT_SKIP_SLOWER_THAN)))
+        self.slow_spin.setToolTip(
+            "A series whose middle shutter speed is longer than this is left alone and not "
+            "listed, because long exposures are usually about moving water. 0 turns it off."
+        )
+        slow_row = QHBoxLayout()
+        slow_row.addWidget(QLabel("Skip series slower than:"))
+        slow_row.addWidget(self.slow_spin)
+        slow_row.addStretch()
+
         self.log = QTextEdit()
         self.log.setReadOnly(True)
 
@@ -330,6 +349,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.split_content_cb)
         layout.addWidget(self.flag_content_cb)
         layout.addLayout(settings_row)
+        layout.addLayout(slow_row)
         layout.addLayout(archive_header)
         layout.addWidget(self.archive_edit)
         layout.addLayout(run_row)
@@ -417,6 +437,7 @@ class MainWindow(QMainWindow):
     def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content):
         config.save_config(
             source=str(folder), recurse=recurse, gap=gap,
+            skip_slower_than=self.slow_spin.value(),
             recoverable_clip=clip, holding_folder=holding,
             tiebreak_close_groups=tiebreak,
             split_on_content_hash=split_content,
@@ -459,7 +480,8 @@ class MainWindow(QMainWindow):
         self.thread = QThread()
         self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content,
                                  archive_pairs=pairs,
-                                 apply_after=apply_after)
+                                 apply_after=apply_after,
+                                 skip_slower_than=self.slow_spin.value())
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)

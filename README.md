@@ -316,6 +316,15 @@ holding folder).
 
 ---
 
+## Long exposures
+
+A series whose middle shutter speed is slower than 1/4 s is left alone and not
+listed, since that is usually about moving water. Change the limit with "Skip series
+slower than" (`--skip-slower-than`); 0 turns it off.
+
+The gap between frames allows for the shutter time and long-exposure noise
+reduction, so slow brackets stay together.
+
 ## For development
 
 ### Requirements
@@ -390,7 +399,9 @@ the only part that needs those, isn't exercised — it's built from
 
 ## Supported RAW extensions
 
-`.raf .nef .cr2 .cr3 .arw .orf .rw2 .dng`
+`.raf .nef .nrw .cr2 .cr3 .crw .arw .orf .rw2 .mrw .pef .srw`
+
+`.dng` is not scanned; merged `-HDR.dng` and `-Pano.dng` files are still noted.
 
 ## Where this came from
 

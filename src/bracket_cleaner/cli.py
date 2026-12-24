@@ -43,6 +43,11 @@ def main(argv=None) -> int:
         help=f"Max seconds between frames in the same bracket set (default {core.DEFAULT_GAP_SECONDS})",
     )
     ap.add_argument(
+        "--skip-slower-than", type=float, default=core.DEFAULT_SKIP_SLOWER_THAN, metavar="SECONDS",
+        help="Leave alone any series whose middle shutter speed is longer than this "
+             f"(default {core.DEFAULT_SKIP_SLOWER_THAN}; 0 turns the check off)",
+    )
+    ap.add_argument(
         "--recoverable-clip", type=float, default=core.DEFAULT_RECOVERABLE_CLIP_PCT,
         help="Clip-highlight pct budget: picks the brightest frame in a set whose clipped-highlight "
              f"area stays within this budget, an ETTR-style pick (default {core.DEFAULT_RECOVERABLE_CLIP_PCT})",
@@ -190,6 +195,7 @@ def main(argv=None) -> int:
     for f in shoot_folders:
         r = core.scan_folder(
             f, args.gap, args.recoverable_clip, progress_cb=print,
+            skip_slower_than=args.skip_slower_than,
             tiebreak_close_groups=args.tiebreak_close_groups,
             split_on_content_hash=args.split_on_content_change,
             flag_content_hash_mismatch=args.flag_content_mismatch,

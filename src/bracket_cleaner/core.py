@@ -60,6 +60,7 @@ import io
 import json
 import math
 import os
+import statistics
 import re
 import shutil
 import subprocess
@@ -75,7 +76,8 @@ import numpy as np
 import rawpy
 from PIL import Image
 
-RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2"}   # no .dng: not used for bracketing
+RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2",
+            ".crw", ".mrw", ".nrw", ".pef", ".srw"}   # no .dng: not used for bracketing
 
 # Filename suffixes that mark a file as a *merged output*, not a raw capture
 # frame -- e.g. "20240616 Thacher XS10.6253-HDR.dng". These are never
@@ -159,6 +161,9 @@ _NRS_CAMERA_PREFIXES = (
 CAMERA_TAG_RE = re.compile(rf"({_NRS_CAMERA_PREFIXES})")
 
 DEFAULT_GAP_SECONDS = 6.0
+# A series whose middle shutter speed is slower than this is left alone: long
+# exposures are a choice about movement (water), not exposure bracketing. 0 = off.
+DEFAULT_SKIP_SLOWER_THAN = 0.25
 DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
 DEFAULT_HOLDING_FOLDER = "_BracketCulls"
 
@@ -319,6 +324,7 @@ class ScanResult:
     # is left at its default (n_raw included, even if the folder does
     # have RAW files -- they were simply never looked at).
     skipped: bool = False
+    n_slow_series: int = 0    # series left alone for their long shutter speeds
 
     @property
     def n_hard(self) -> int:
@@ -853,6 +859,13 @@ def shot_time(fr: Frame) -> float:
     return fr.capture_time if fr.capture_time is not None else fr.mtime
 
 
+def is_slow_series(frames, slower_than: float) -> bool:
+    """Whether the middle shutter speed of a series is longer than
+    slower_than seconds. False when the check is off (0) or unknown."""
+    times = [fr.exposure_time for fr in frames if fr.exposure_time]
+    return bool(slower_than > 0 and times and statistics.median(times) > slower_than * 1.001)
+
+
 def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):
     """Group raw frames into bracket sets by capture-time proximity, then
     split where the next bracket starts (see _new_bracket_starts) or, without
@@ -876,7 +889,11 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
     frames_sorted = sorted(raws, key=shot_time)
     time_runs, current = [], []
     for fr in frames_sorted:
-        if current and (shot_time(fr) - shot_time(current[-1])) > gap_seconds:
+        # Measured from the previous start, less twice its shutter time: the
+        # exposure itself, then long-exposure noise reduction, which takes as
+        # long again before the next frame can begin.
+        if current and (shot_time(fr) - shot_time(current[-1])
+                        - 2 * (current[-1].exposure_time or 0)) > gap_seconds:
             time_runs.append(current)
             current = []
         current.append(fr)
@@ -1131,6 +1148,7 @@ def scan_folder(
     split_on_content_hash: bool = False,
     flag_content_hash_mismatch: bool = False,
     hold_doubtful: bool = False,
+    skip_slower_than: float = DEFAULT_SKIP_SLOWER_THAN,
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
@@ -1271,6 +1289,11 @@ def scan_folder(
             singles.extend(g)
             continue
 
+        if is_slow_series(g, skip_slower_than):
+            singles.extend(g)    # kept, and never listed for review
+            result.n_slow_series += 1
+            continue
+
         brightest_val = max(fr.mean_brightness for fr in g)
         spread_ratio = brightness_spread_ratio(g)
 
@@ -1358,8 +1381,10 @@ def scan_folder(
         override_note = f", kept {n_overridden} previous override(s)" if n_overridden else ""
         if n_resolutions_kept:
             override_note += f", kept {n_resolutions_kept} previous pano/burst decision(s)"
+        if result.n_slow_series:
+            excluded_note += f", {result.n_slow_series} long-exposure series skipped"
         progress_cb(
-            f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} single file(s) left alone"
+            f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} file(s) left alone"
             f"{excluded_note}{override_note}"
         )
     return result

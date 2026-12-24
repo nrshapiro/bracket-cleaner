@@ -201,6 +201,8 @@ def tally_folder(
         for g in groups:
             if len(g) < 2:
                 continue  # a single frame is never an archive candidate
+            if core.is_slow_series(g, core.DEFAULT_SKIP_SLOWER_THAN):
+                continue
 
             brightest = max(fr.mean_brightness for fr in g)
 

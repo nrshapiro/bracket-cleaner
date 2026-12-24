@@ -1837,3 +1837,44 @@ def test_score_frame_takes_orientation_from_the_picture_not_the_flag(tmp_path, m
     monkeypatch.setattr(core.rawpy, "imread", lambda p: FakeRaw())
     fr, _ = core.score_frame(touch(tmp_path / "a.raf"))
     assert (fr.orientation, fr.width, fr.height) == ("portrait", 4000, 6000)
+
+
+def _slow(times, start=0.0):
+    frames = [make_frame(Path(f"s{i}.raf"), start + i, 100) for i in range(len(times))]
+    for fr, t in zip(frames, times):
+        fr.exposure_time = t
+    return frames
+
+
+def test_slow_series_is_judged_on_the_middle_shutter_speed():
+    assert not core.is_slow_series(_slow([0.1, 0.4, 0.025]), 0.25)
+    assert not core.is_slow_series(_slow([0.25, 1.0, 1 / 15]), 0.25)
+    assert core.is_slow_series(_slow([0.4, 1.5, 0.1]), 0.25)
+    assert not core.is_slow_series(_slow([0.4, 1.5, 0.1]), 0)
+
+
+def test_long_exposures_with_noise_reduction_stay_together():
+    frames = _slow([2.5, 10.0, 0.625])
+    for fr, t in zip(frames, [0.0, 3.0, 23.0]):
+        fr.mtime = t
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [3]
+
+
+def test_scan_leaves_slow_series_alone(tmp_path, monkeypatch):
+    frames = {}
+    for i, (name, t) in enumerate(zip(["a.raf", "b.raf", "c.raf"], [0.5, 2.0, 0.125])):
+        fr = make_frame(touch(tmp_path / name), mtime=i, brightness=[100, 190, 50][i])
+        fr.exposure_time = t
+        frames[name] = fr
+    monkeypatch.setattr(core, "score_frame", lambda p, **k: frames[p.name])
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {})
+    off = core.scan_folder(tmp_path, skip_slower_than=0)
+    on = core.scan_folder(tmp_path)
+    assert len(off.bracket_sets) == 1 and off.n_slow_series == 0
+    assert not on.bracket_sets and not on.excluded_bursts and on.n_slow_series == 1
+    assert all(fr.action == "keep" for fr in on.singles)
+
+
+def test_old_canon_crw_files_are_found(tmp_path):
+    touch(tmp_path / "a.CRW")
+    assert [p.name for p in core.find_raw_files(tmp_path)[0]] == ["a.CRW"]
