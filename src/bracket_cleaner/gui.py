@@ -341,11 +341,11 @@ class MainWindow(QMainWindow):
         self.slow_spin.setDecimals(2)
         self.slow_spin.setSuffix(" s")
         self.slow_spin.setValue(saved_limit if saved_limit > 0 else core.DEFAULT_SKIP_SLOWER_THAN)
-        self.slow_spin.setToolTip("A series is a long exposure if its middle shutter speed is slower than this.")
+        self.slow_spin.setToolTip("A series is a long exposure if any frame in it has a shutter speed slower than this.")
         slow_row = QHBoxLayout()
         slow_row.addWidget(QLabel("Long exposures:"))
         slow_row.addWidget(self.long_combo)
-        slow_row.addWidget(QLabel("slower than:"))
+        slow_row.addWidget(QLabel("any shutter speed slower than:"))
         slow_row.addWidget(self.slow_spin)
         slow_row.addStretch()
 

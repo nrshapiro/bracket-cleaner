@@ -60,7 +60,6 @@ import io
 import json
 import math
 import os
-import statistics
 import re
 import shutil
 import subprocess
@@ -161,7 +160,7 @@ _NRS_CAMERA_PREFIXES = (
 CAMERA_TAG_RE = re.compile(rf"({_NRS_CAMERA_PREFIXES})")
 
 DEFAULT_GAP_SECONDS = 6.0
-# A series whose middle shutter speed is slower than this is left alone: long
+# A series with any shutter speed slower than this is left alone: long
 # exposures are a choice about movement (water), not exposure bracketing. 0 = off.
 DEFAULT_SKIP_SLOWER_THAN = 0.25
 # What a scan does with series slower than that: "skip" them, "include" them
@@ -898,10 +897,10 @@ def shot_time(fr: Frame) -> float:
 
 
 def is_slow_series(frames, slower_than: float) -> bool:
-    """Whether the middle shutter speed of a series is longer than
+    """Whether any shutter speed in a series is longer than
     slower_than seconds. False when the check is off (0) or unknown."""
     times = [fr.exposure_time for fr in frames if fr.exposure_time]
-    return bool(slower_than > 0 and times and statistics.median(times) > slower_than * 1.001)
+    return bool(slower_than > 0 and times and max(times) > slower_than * 1.001)
 
 
 def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):

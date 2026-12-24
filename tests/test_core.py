@@ -1846,9 +1846,9 @@ def _slow(times, start=0.0):
     return frames
 
 
-def test_slow_series_is_judged_on_the_middle_shutter_speed():
-    assert not core.is_slow_series(_slow([0.1, 0.4, 0.025]), 0.25)
-    assert not core.is_slow_series(_slow([0.25, 1.0, 1 / 15]), 0.25)
+def test_slow_series_is_judged_on_the_longest_shutter_speed():
+    assert not core.is_slow_series(_slow([1 / 15, 0.25, 1 / 60]), 0.25)
+    assert core.is_slow_series(_slow([0.25, 1.0, 1 / 15]), 0.51)
     assert core.is_slow_series(_slow([0.4, 1.5, 0.1]), 0.25)
     assert not core.is_slow_series(_slow([0.4, 1.5, 0.1]), 0)
 

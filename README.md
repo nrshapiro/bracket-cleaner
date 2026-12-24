@@ -318,7 +318,7 @@ holding folder).
 
 ## Long exposures
 
-A series whose middle shutter speed is slower than 1/4 s counts as a long
+A series with any shutter speed slower than 1/4 s counts as a long
 exposure, usually moving water. "Long exposures" (`--long-exposures`) chooses
 Skip (default, left alone and not listed), Include, or Only. The limit is
 adjustable (`--skip-slower-than`). Apply one pass before running another, since

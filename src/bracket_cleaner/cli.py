@@ -44,7 +44,7 @@ def main(argv=None) -> int:
     )
     ap.add_argument(
         "--skip-slower-than", type=float, default=core.DEFAULT_SKIP_SLOWER_THAN, metavar="SECONDS",
-        help="Leave alone any series whose middle shutter speed is longer than this "
+        help="Leave alone any series with any shutter speed longer than this "
              f"(default {core.DEFAULT_SKIP_SLOWER_THAN}; 0 turns the check off)",
     )
     ap.add_argument(
