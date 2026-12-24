@@ -566,6 +566,10 @@ def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
             [exe, "-j", "-n", "-FocalLength", "-ExposureTime", "-FNumber", "-ISO",
              "-@", argfile_path],
             capture_output=True, text=True, timeout=120,
+            # Without this the windowed Windows app opens a console window
+            # for every folder scanned. The flag only exists on Windows.
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         entries = json.loads(proc.stdout) if proc.stdout.strip() else []
         for entry in entries:

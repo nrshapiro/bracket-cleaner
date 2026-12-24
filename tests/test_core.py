@@ -1755,3 +1755,17 @@ def test_report_gives_each_burst_frame_its_own_box_and_numbers(tmp_path):
     html = result.html_path.read_text(encoding="utf-8")
     assert html.count('type="checkbox" class="burst-frame-checkbox"') == 2
     assert "sharpness 101" in html and "clip-lo" in html
+
+
+def test_exiftool_runs_without_opening_a_console_window(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(*args, **kwargs):
+        seen.update(kwargs)
+        return type("P", (), {"stdout": "[]"})()
+
+    monkeypatch.setattr(core, "_find_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(core.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(core.subprocess, "run", fake_run)
+    core.read_exif_batch([touch(tmp_path / "a.raf")])
+    assert seen["creationflags"] == 0x08000000
