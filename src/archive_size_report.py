@@ -21,12 +21,9 @@ candidate, and its file size is added to the total.
 
 WHAT IT DOES NOT COUNT (today)
 -------------------------------
-- Time-clustered groups whose exposure barely varies (spread_ratio under
-  core.MIN_BRACKET_SPREAD_RATIO) -- these are left alone by bracket-cleaner
-  by default because they're probably a panorama sweep or same-exposure
-  burst, not a real bracket. They're reported separately (count + bytes)
-  so you can see how big that category is, but they are NOT added to the
-  archive total, because nothing moves them today.
+- Time-clustered groups that aren't brackets (core.is_exposure_bracket) --
+  left alone by default, probably a panorama sweep or burst. They're reported
+  separately (count + bytes) and NOT added to the archive total.
 - Edit-lineage TIFF/PSD generations (a separate, not-yet-built problem).
 - The "HDR source" and "panorama source" categories' eventual special
   retention rule (design doc: keep the merged output, archive the sources)
@@ -163,14 +160,16 @@ class ReportTotals:
         return sum(1 for f in self.folders if f.error)
 
 
-def _score_one_no_write(path: Path, focal_length_mm: Optional[float]):
+def _score_one_no_write(path: Path, exif: Optional[dict]):
     """Like core.score_frame, but we never care about the thumbnail image
     it also returns -- this never writes anything to disk, unlike
     core.scan_folder's own _score_one, which saves a thumbnail JPEG into
     each folder. That's the whole point of this script: zero footprint on
     your real library."""
-    result = core.score_frame(path, focal_length_mm=focal_length_mm)
-    return result[0] if isinstance(result, tuple) else result
+    result = core.score_frame(path, focal_length_mm=(exif or {}).get("focal_length_mm"))
+    fr = result[0] if isinstance(result, tuple) else result
+    core._set_exposure(fr, exif)
+    return fr
 
 
 def tally_folder(
@@ -191,11 +190,11 @@ def tally_folder(
             return t
         t.raw_bytes = sum(p.stat().st_size for p in raws)
 
-        focal_map = core.read_focal_lengths_batch(raws)
+        exif_map = core.read_exif_batch(raws)
         max_workers = min(8, os.cpu_count() or 4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
             scored = list(
-                ex.map(lambda p: _score_one_no_write(p, focal_map.get(p.name)), raws)
+                ex.map(lambda p: _score_one_no_write(p, exif_map.get(p.name)), raws)
             )
 
         groups = core.group_into_sets(scored, gap_seconds, split_on_content_hash=False)
@@ -204,10 +203,8 @@ def tally_folder(
                 continue  # a single frame is never an archive candidate
 
             brightest = max(fr.mean_brightness for fr in g)
-            darkest = min(fr.mean_brightness for fr in g)
-            spread_ratio = brightest / darkest if darkest > 0 else float("inf")
 
-            if spread_ratio < core.MIN_BRACKET_SPREAD_RATIO:
+            if not core.is_exposure_bracket(g):
                 # Left alone by bracket-cleaner today (probable pano/burst)
                 t.n_excluded += len(g)
                 t.excluded_bytes += sum(fr.size_bytes for fr in g)

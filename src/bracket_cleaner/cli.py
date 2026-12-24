@@ -82,7 +82,7 @@ def main(argv=None) -> int:
     )
     ap.add_argument(
         "--tiebreak-close-groups", action="store_true",
-        help="Also pick a keeper for time-clustered groups whose exposure barely varies, instead of "
+        help="Also pick a keeper for time-clustered groups that aren't brackets, instead of "
              "leaving them alone. Those groups are often a panorama sweep or same-exposure burst, not "
              "a real bracket -- turning this on risks moving real panorama source frames to holding, "
              "so review the report's flagged 'close-exposure' sets before applying",

@@ -134,7 +134,7 @@ def test_open_report_falls_back_gracefully_on_a_genuine_path_mismatch(window, tm
 
 def test_archive_list_is_parsed_and_passed_on(window, tmp_path):
     window.archive_edit.setPlainText(str(tmp_path / "Photos"))
-    assert window._archive_pairs() == [((tmp_path / "Photos").resolve(), tmp_path.resolve() / "PhotosArchive")]
+    assert window._archive_pairs() == [((tmp_path / "Photos").resolve(), tmp_path.resolve() / "PhotosRetired")]
 
 
 def test_bad_archive_line_stops_before_anything_runs(window, tmp_path, monkeypatch):

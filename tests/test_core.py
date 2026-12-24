@@ -17,8 +17,12 @@ from bracket_cleaner import core
 
 
 def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0,
-               orientation="landscape", focal_length_mm=None, content_hash=0):
+               orientation="landscape", focal_length_mm=None, content_hash=0, exif=True):
+    # By default the camera settings agree with the brightness (gamma 2.2).
+    settings = dict(exposure_time=(brightness / 100) ** 2.2 / 100, f_number=4.0, iso=100.0) \
+        if exif and brightness > 0 else {}
     return core.Frame(
+        **settings,
         path=path, mtime=mtime, mean_brightness=brightness,
         clip_hi_pct=clip_hi, clip_lo_pct=clip_lo, sharpness=sharpness,
         size_bytes=size_bytes, orientation=orientation,
@@ -524,7 +528,7 @@ def test_tiebreak_close_groups_off_by_default_leaves_burst_untouched(tmp_path, m
     for n in names:
         touch(folder / n)
     frames_by_name = {
-        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        n: make_frame(folder / n, mtime=float(i), brightness=b, exif=False)
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
@@ -547,7 +551,7 @@ def test_tiebreak_close_groups_on_picks_a_keeper(tmp_path, monkeypatch):
     for n in names:
         touch(folder / n)
     frames_by_name = {
-        n: make_frame(folder / n, mtime=float(i), brightness=b)
+        n: make_frame(folder / n, mtime=float(i), brightness=b, exif=False)
         for i, (n, b) in enumerate(zip(names, brightnesses))
     }
 
@@ -747,11 +751,12 @@ def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_pa
 
     # First bracket set: f0/f1, 1s apart. Default keeper (brightest,
     # within clip budget) is f1.
-    for n in ("f0.raf", "f1.raf"):
+    for n in ("f0.raf", "f1.raf", "e1.raf"):
         touch(folder / n)
     frames_by_name = {
         "f0.raf": make_frame(folder / "f0.raf", mtime=0.0, brightness=10),
         "f1.raf": make_frame(folder / "f1.raf", mtime=1.0, brightness=50),
+        "e1.raf": make_frame(folder / "e1.raf", mtime=2.0, brightness=25),
     }
 
     def fake_score_frame(path, focal_length_mm=None):
@@ -761,7 +766,7 @@ def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_pa
     first = core.scan_folder(folder, gap_seconds=6.0)
     assert len(first.bracket_sets) == 1
     first_frames = {fr.path.name: fr.action for fr in first.bracket_sets[0].frames}
-    assert first_frames == {"f0.raf": "move", "f1.raf": "keep"}
+    assert first_frames == {"f0.raf": "move", "f1.raf": "keep", "e1.raf": "move"}
 
     # Hand-edit the decisions file (as the report's checkboxes, or a
     # text editor, would): flip the pick the other way.
@@ -772,10 +777,11 @@ def test_scan_folder_preserves_hand_picked_overrides_and_scores_new_files(tmp_pa
 
     # Now add a second, independent bracket set -- new files that were
     # never part of the last scan -- well outside the gap window.
-    for n in ("f2.raf", "f3.raf"):
+    for n in ("f2.raf", "f3.raf", "e3.raf"):
         touch(folder / n)
     frames_by_name["f2.raf"] = make_frame(folder / "f2.raf", mtime=20.0, brightness=10)
     frames_by_name["f3.raf"] = make_frame(folder / "f3.raf", mtime=21.0, brightness=50)
+    frames_by_name["e3.raf"] = make_frame(folder / "e3.raf", mtime=22.0, brightness=25)
 
     second = core.scan_folder(folder, gap_seconds=6.0)
     assert len(second.bracket_sets) == 2
@@ -1038,12 +1044,13 @@ def test_group_into_sets_splits_on_content_hash_when_enabled():
 def test_scan_folder_flags_group_with_mixed_content_when_enabled(tmp_path, monkeypatch):
     folder = tmp_path / "shoot"
     folder.mkdir()
-    names = ["a.raf", "b.raf"]
+    names = ["a.raf", "b.raf", "c.raf"]
     for n in names:
         touch(folder / n)
     frames_by_name = {
         "a.raf": make_frame(folder / "a.raf", mtime=0, brightness=10, content_hash=0x0),
         "b.raf": make_frame(folder / "b.raf", mtime=1, brightness=30, content_hash=0xFFFFFFFFFFFFFFFF),
+        "c.raf": make_frame(folder / "c.raf", mtime=2, brightness=60, content_hash=0x0),
     }
 
     def fake_score_frame(path, focal_length_mm=None):
@@ -1056,7 +1063,7 @@ def test_scan_folder_flags_group_with_mixed_content_when_enabled(tmp_path, monke
     assert result.bracket_sets[0].content_hash_flag is True
 
     # Nothing was excluded or re-grouped -- just flagged.
-    assert len(result.bracket_sets[0].frames) == 2
+    assert len(result.bracket_sets[0].frames) == 3
 
 
 def test_scan_folder_reuses_cached_scores_for_unchanged_files_on_rescan(tmp_path, monkeypatch):
@@ -1473,7 +1480,7 @@ def _bracket_decisions(folder):
 def test_parse_archive_pairs_defaults_to_sibling_archive(tmp_path):
     photos = tmp_path / "Photos"
     pairs = core.parse_archive_pairs([str(photos), ""])
-    assert pairs == [(photos.resolve(), photos.resolve().parent / "PhotosArchive")]
+    assert pairs == [(photos.resolve(), photos.resolve().parent / "PhotosRetired")]
 
 
 def test_parse_archive_pairs_rejects_unsafe_lists(tmp_path):
@@ -1498,7 +1505,7 @@ def test_apply_folder_mirrors_path_under_archive_root_for_its_drive(tmp_path):
 
     result = core.apply_folder(shoot, archive_pairs=pairs)
 
-    dest = tmp_path / "f" / "PhotosArchive" / "2016" / "Elk Lake"
+    dest = tmp_path / "f" / "PhotosRetired" / "2016" / "Elk Lake"
     assert result.moved == 2 and result.holding_dir == dest.resolve()
     assert (dest / "move.raf").exists() and (dest / "move.xmp").exists()
     assert (shoot / "keep.raf").exists() and not (shoot / core.DEFAULT_HOLDING_FOLDER).exists()
@@ -1516,14 +1523,14 @@ def test_apply_folder_through_a_link_uses_the_real_drive(tmp_path):
 
     core.apply_folder(virtual / "2016" / "shoot", archive_pairs=core.parse_archive_pairs([str(photos)]))
 
-    assert (tmp_path / "e" / "PhotosArchive" / "2016" / "shoot" / "move.raf").exists()
+    assert (tmp_path / "e" / "PhotosRetired" / "2016" / "shoot" / "move.raf").exists()
 
 
 def test_apply_folder_never_overwrites_an_archived_file(tmp_path):
     photos = tmp_path / "Photos"
     shoot = photos / "shoot"
     _bracket_decisions(shoot)
-    old = touch(tmp_path / "PhotosArchive" / "shoot" / "move.xmp", b"old")
+    old = touch(tmp_path / "PhotosRetired" / "shoot" / "move.xmp", b"old")
 
     result = core.apply_folder(shoot, archive_pairs=core.parse_archive_pairs([str(photos)]))
 
@@ -1543,8 +1550,8 @@ def test_apply_folder_outside_listed_roots_uses_holding_folder(tmp_path):
 
 def test_recursive_discovery_skips_archive_roots(tmp_path):
     touch(tmp_path / "Photos" / "a.raf")
-    touch(tmp_path / "PhotosArchive" / "b.raf")
-    touch(tmp_path / "PhotosArchive" / core.DECISIONS_JSON_NAME, b"{}")
+    touch(tmp_path / "PhotosRetired" / "b.raf")
+    touch(tmp_path / "PhotosRetired" / core.DECISIONS_JSON_NAME, b"{}")
     pairs = core.parse_archive_pairs([str(tmp_path / "Photos")])
 
     assert core.discover_shoot_folders(tmp_path, True, archive_pairs=pairs) == [(tmp_path / "Photos").resolve()]
@@ -1651,11 +1658,9 @@ def test_manual_lens_without_aperture_uses_shutter_and_iso():
     assert core.is_exposure_bracket(frames)
 
 
-def test_missing_exif_falls_back_to_brightness_ratio():
-    close = [make_frame(Path(f"m{i}.raf"), i, b) for i, b in enumerate([85, 110, 138])]
-    wide = [make_frame(Path(f"w{i}.raf"), i, b) for i, b in enumerate([20, 60, 120])]
-    assert not core.is_exposure_bracket(close)
-    assert core.is_exposure_bracket(wide)
+def test_without_camera_settings_nothing_is_a_bracket():
+    wide = [make_frame(Path(f"w{i}.raf"), i, b, exif=False) for i, b in enumerate([20, 60, 120])]
+    assert not core.is_exposure_bracket(wide)
 
 
 @pytest.mark.parametrize("order", [(0, -0.75, 0.75), (-0.75, 0, 0.75), (0, -2, 2)])
@@ -1788,3 +1793,47 @@ def test_parse_capture_time():
     assert core.parse_capture_time("2006:01:01 14:30:07", "50") - a == pytest.approx(2.5)
     assert core.parse_capture_time(None) is None
     assert core.parse_capture_time("0000:00:00 00:00:00") is None
+
+
+def test_a_bracket_needs_three_different_settings():
+    assert not core.is_exposure_bracket(shots([(60, -1), (140, 1)]))
+    assert not core.is_exposure_bracket(shots([(60, -1), (60, -1), (140, 1)]))
+    assert core.is_exposure_bracket(shots([(80, -0.33), (100, 0), (125, 0.33)]))
+
+
+def test_dng_is_not_scanned_but_merged_dng_is_noted(tmp_path):
+    touch(tmp_path / "a.raf")
+    touch(tmp_path / "b.dng")
+    touch(tmp_path / "a-HDR.dng")
+    raws, merges = core.find_raw_files(tmp_path)
+    assert [p.name for p in raws] == ["a.raf"]
+    assert [p.name for p in merges] == ["a-HDR.dng"]
+
+
+def test_different_dimensions_are_never_grouped():
+    frames = [make_frame(Path(f"d{i}.raf"), i, 100) for i in range(4)]
+    for fr, size in zip(frames, [(6000, 4000)] * 2 + [(4000, 3000)] * 2):
+        fr.width, fr.height = size
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [2, 2]
+
+
+def test_score_frame_takes_orientation_from_the_picture_not_the_flag(tmp_path, monkeypatch):
+    buf = core.io.BytesIO()
+    core.Image.new("RGB", (40, 60)).save(buf, format="JPEG")   # already upright
+
+    class FakeRaw:
+        sizes = type("S", (), {"flip": 0, "width": 6000, "height": 4000})()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            fmt = type("F", (), {"name": "JPEG"})()
+            return type("T", (), {"format": fmt, "data": buf.getvalue()})()
+
+    monkeypatch.setattr(core.rawpy, "imread", lambda p: FakeRaw())
+    fr, _ = core.score_frame(touch(tmp_path / "a.raf"))
+    assert (fr.orientation, fr.width, fr.height) == ("portrait", 4000, 6000)

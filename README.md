@@ -37,11 +37,11 @@ then **Run anyway**.
 
 To get culls out of the photo tree altogether, list one line per drive:
 
-    E:\Photos = E:\PhotosArchive
-    F:\Photos = F:\PhotosArchive
+    E:\Photos = E:\PhotosRetired
+    F:\Photos = F:\PhotosRetired
 
 A frame culled from `E:\Photos\2016\Elk Lake` moves to
-`E:\PhotosArchive\2016\Elk Lake`. Junctions are followed to the real
+`E:\PhotosRetired\2016\Elk Lake`. Junctions are followed to the real
 folder first, so scanning through a junctioned tree gives the same result.
 Anything not under a listed photo folder still goes to the holding folder
 inside its shoot. An existing archived file is never overwritten.
@@ -174,16 +174,19 @@ sweep or a continuous burst can land in the same time window.
 "Close together" is judged by the capture time recorded in the photo, not the
 file's date, which copying or processing can change.
 
-A time-clustered group becomes a bracket set when its recorded exposure
-(shutter speed, aperture and ISO, read with exiftool) differs by at least
-0.5 stop **and** the frames given more exposure actually look brighter. The
-second test is what keeps out an auto-exposure panorama, which changes
-settings to hold brightness level. Brackets of 2/3, 3/4 or 1 stop therefore
-qualify, however they were made (auto bracketing or by hand).
+A time-clustered group becomes a bracket set only when, going by the recorded
+shutter speed, aperture and ISO (read with exiftool):
 
-Where exposure data can't be read, the older test applies: the brightest
-preview must be at least `MIN_BRACKET_SPREAD_RATIO` (2.5x) brighter
-than its darkest. A group that doesn't pass is left
+- there are **at least three different exposure settings**, and
+- they differ by **at least 0.5 stop** from darkest to brightest.
+
+Preview brightness can only veto: frames given more exposure must not look
+darker. All frames must also come from the same camera, with the same pixel
+dimensions and orientation. `.dng` files are not scanned (merged `-HDR.dng` /
+`-Pano.dng` outputs are still noted). Without readable camera settings, nothing
+is treated as a bracket.
+
+A group that doesn't pass is left
 completely untouched — nothing in it is ever marked "move" — and shown
 in the report under its own heading ("left alone — likely panorama or
 burst") so you can confirm that's actually what it is. To

@@ -212,7 +212,7 @@ class MainWindow(QMainWindow):
         )
         self.tiebreak_cb.setChecked(bool(last.get("tiebreak_close_groups", False)))
         self.tiebreak_cb.setToolTip(
-            "Off (default): a time-clustered group whose exposure barely varies is left alone -- "
+            "Off (default): a time-clustered group that isn't a bracket is left alone -- "
             "it's often a panorama sweep or same-exposure burst, not a real bracket.\n"
             "On: picks a 'best' frame from those groups too and moves the rest, same as a real "
             "bracket. Useful when you can see by eye that one frame is clearly the keeper, but if "
@@ -259,7 +259,7 @@ class MainWindow(QMainWindow):
 
         archive_label = QLabel("Archive folders (one per line: photo folder = archive folder):")
         self.archive_edit = QPlainTextEdit("\n".join(last.get("archive_pairs", [])))
-        self.archive_edit.setPlaceholderText("E:\\Photos = E:\\PhotosArchive")
+        self.archive_edit.setPlaceholderText("E:\\Photos = E:\\PhotosRetired")
         self.archive_edit.setFixedHeight(80)
         self.archive_edit.setToolTip(
             "Culls from under a listed photo folder move to the same relative path under its archive "

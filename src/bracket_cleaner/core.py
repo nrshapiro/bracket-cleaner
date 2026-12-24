@@ -75,7 +75,7 @@ import numpy as np
 import rawpy
 from PIL import Image
 
-RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2", ".dng"}
+RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2"}   # no .dng: not used for bracketing
 
 # Filename suffixes that mark a file as a *merged output*, not a raw capture
 # frame -- e.g. "20240616 Thacher XS10.6253-HDR.dng". These are never
@@ -93,7 +93,7 @@ MERGE_SUFFIX_RE = re.compile(r"(?:-(?:HDR|Pano|Panorama|Merge|Merged|Stack))+$",
 # panorama/HDR software. These never count as raw capture frames (an
 # ordinary unmerged bracket frame is always one of RAW_EXTS in Neil's
 # workflow), only as possible merge markers.
-MERGE_MARKER_EXTS = {".tif", ".tiff", ".jpg", ".jpeg"}
+MERGE_MARKER_EXTS = {".tif", ".tiff", ".jpg", ".jpeg", ".dng"}
 
 THUMB_SIZE = (480, 480)
 HIGHLIGHT_THRESH = 250     # 0-255 gray value counted as "blown"
@@ -126,6 +126,9 @@ HDR_RATIO_THRESH = 0.5
 # left untouched instead of having a "best" frame picked from it -- see
 # ExcludedBurst.
 MIN_BRACKET_SPREAD_RATIO = 2.5
+# Neil's rules: a bracket has at least this many different exposure settings,
+# differing by at least MIN_EXPOSURE_SPREAD_STOPS from darkest to brightest.
+MIN_BRACKET_EXPOSURES = 3
 # When EXIF exposure settings are readable for every frame in a group, they
 # decide instead of the ratio above: the settings must differ by at least
 # MIN_EXPOSURE_SPREAD_STOPS and the preview brightness must move with them
@@ -226,6 +229,8 @@ class Frame:
     f_number: Optional[float] = None          # None/0 with a manual lens
     iso: Optional[float] = None
     capture_time: Optional[float] = None      # EXIF DateTimeOriginal, see parse_capture_time
+    width: Optional[int] = None               # RAW image size, as displayed
+    height: Optional[int] = None
     content_hash: int = 0          # see content_hash_of -- 0 before scoring
 
 
@@ -259,7 +264,7 @@ def hold_reason(bset: BracketSet) -> str:
     if bset.needs_merge and not bset.merged_file:
         return "High dynamic range: you may want the other exposures for a merge."
     if bset.close_exposure:
-        return "Exposure barely varies: this may be a panorama or burst, not a bracket."
+        return "Did not pass the bracket test: it may be a panorama or burst."
     if bset.content_hash_flag:
         return "The frames may show different scenes."
     return ""
@@ -425,12 +430,12 @@ def _skip_walk_dir(name: str, holding_name: str) -> bool:
 
 
 def default_archive_root(photo_root: Path) -> Path:
-    """E:\\Photos -> E:\\PhotosArchive: a sibling, so the two sort together
+    """E:\\Photos -> E:\\PhotosRetired: a sibling, so the two sort together
     and the archive stays outside the photo tree."""
     if not photo_root.name:
-        raise ValueError(f"{photo_root}: a whole drive has no name to add \"Archive\" to -- "
+        raise ValueError(f"{photo_root}: a whole drive has no name to add \"Retired\" to -- "
                          "give the archive folder explicitly (photo folder = archive folder)")
-    return photo_root.with_name(photo_root.name + "Archive")
+    return photo_root.with_name(photo_root.name + "Retired")
 
 
 def parse_archive_pairs(lines) -> list:
@@ -539,6 +544,9 @@ def parse_capture_time(value, subsec=None) -> Optional[float]:
     return seconds
 
 
+EXIF_BATCH_SIZE = 500
+
+
 def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
     """Read EXIF FocalLength and the exposure settings (ExposureTime,
     FNumber, ISO) for many files in a single exiftool call, keyed by
@@ -569,6 +577,15 @@ def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
     exe = _find_exiftool()
     if not exe:
         return result
+    # In pieces, so a very large folder can't run into the timeout and come
+    # back with nothing.
+    for start in range(0, len(paths), EXIF_BATCH_SIZE):
+        result.update(_run_exiftool(exe, paths[start:start + EXIF_BATCH_SIZE]))
+    return result
+
+
+def _run_exiftool(exe: str, paths: list[Path]) -> dict[str, dict]:
+    result: dict[str, dict] = {}
     argfile_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -706,6 +723,7 @@ def score_frame(path: Path, focal_length_mm: Optional[float] = None):
         with rawpy.imread(str(path)) as raw:
             thumb = raw.extract_thumb()
             flip = raw.sizes.flip
+            width, height = raw.sizes.width, raw.sizes.height
         if thumb.format.name != "JPEG":
             raise ValueError(f"non-JPEG thumb ({thumb.format.name})")
         img = Image.open(io.BytesIO(thumb.data)).convert("RGB")
@@ -716,7 +734,11 @@ def score_frame(path: Path, focal_length_mm: Optional[float] = None):
     rotate = ORIENTATION_ROTATE_FOR_FLIP.get(flip)
     if rotate is not None:
         img = img.transpose(rotate)
-    f.orientation = "portrait" if flip in (5, 6) else "landscape"
+    # The shape as displayed, which a rotation flag alone can get wrong
+    # (a processed file may be rotated already, with no flag).
+    f.orientation = "portrait" if img.height > img.width else "landscape"
+    short, long = sorted((width, height))
+    f.width, f.height = (short, long) if f.orientation == "portrait" else (long, short)
     f.focal_length_mm = focal_length_mm
 
     arr = np.array(img)
@@ -776,13 +798,23 @@ def brightness_spread_ratio(frames) -> float:
     return brightest / darkest if darkest > 0 else float("inf")
 
 
+def count_exposures(stops) -> int:
+    """How many different exposure settings are in a list of stops."""
+    count, last = 0, None
+    for v in sorted(stops):
+        if last is None or v - last > SAME_EXPOSURE_STOPS:
+            count, last = count + 1, v
+    return count
+
+
 def is_exposure_bracket(frames) -> bool:
-    """Whether a group of frames is an exposure bracket. Uses the EXIF
-    exposure settings when every frame has them (see
-    MIN_EXPOSURE_SPREAD_STOPS), else the preview brightness ratio alone."""
+    """Whether a group of frames is an exposure bracket, judged from the
+    camera settings: at least MIN_BRACKET_EXPOSURES different ones spread
+    over MIN_EXPOSURE_SPREAD_STOPS. Without settings it is not a bracket.
+    Preview brightness can only veto."""
     stops = exposure_stops(frames)
-    if stops is None:
-        return brightness_spread_ratio(frames) >= MIN_BRACKET_SPREAD_RATIO
+    if stops is None or count_exposures(stops) < MIN_BRACKET_EXPOSURES:
+        return False
     spread = max(stops) - min(stops)
     if spread < MIN_EXPOSURE_SPREAD_STOPS:
         return False
@@ -862,7 +894,10 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
                     and fr.mean_brightness < prev.mean_brightness * BRIGHTNESS_RESET_RATIO
                 )
             camera_changed = camera_tag(prev.path) != camera_tag(fr.path)
-            orientation_changed = prev.orientation != fr.orientation
+            orientation_changed = (
+                prev.orientation != fr.orientation
+                or (prev.width, prev.height) != (fr.width, fr.height)
+            )
             focal_changed = (
                 prev.focal_length_mm is not None and fr.focal_length_mm is not None
                 and round(prev.focal_length_mm, 1) != round(fr.focal_length_mm, 1)
@@ -1080,11 +1115,11 @@ def discover_cleanup_folders(
 
 
 def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
-    if exif:
-        fr.exposure_time = exif["exposure_time"]
-        fr.f_number = exif["f_number"]
-        fr.iso = exif["iso"]
-        fr.capture_time = exif.get("capture_time")
+    """Copy the camera settings read from a file onto its frame. A value
+    that couldn't be read leaves the frame's as it was."""
+    for name in ("exposure_time", "f_number", "iso", "capture_time"):
+        if exif and exif.get(name) is not None:
+            setattr(fr, name, exif[name])
 
 
 def scan_folder(
@@ -1161,6 +1196,7 @@ def scan_folder(
         cached = frame_cache.get(p.name)
         if (
             cached
+            and "width" in cached    # older entries have no dimensions
             and cached.get("mtime") == st.st_mtime
             and cached.get("size_bytes") == st.st_size
             and thumb_path.exists()
@@ -1181,6 +1217,10 @@ def scan_folder(
          or cache_hits[p].get("capture_time") is None]
     )
 
+    if not _find_exiftool() and progress_cb:
+        progress_cb("WARNING: exiftool not found, so camera settings can't be read "
+                    "and nothing will be treated as a bracket.")
+
     def _score_one(p: Path):
         thumb_name = f"{p.stem}{THUMB_EXT}"
         thumb_path = thumbs_dir / thumb_name
@@ -1200,6 +1240,8 @@ def scan_folder(
                 f_number=cached.get("f_number"),
                 iso=cached.get("iso"),
                 capture_time=cached.get("capture_time"),
+                width=cached.get("width"),
+                height=cached.get("height"),
             )
             _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
@@ -1701,7 +1743,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             'thumbnails, not from the sharpness number alone.</div>'
         )
         close_exposure_note = (
-            f'<div class="close-note">Exposure barely varies across this set '
+            f'<div class="close-note">This set did not pass the bracket test '
             f'({bset.spread_ratio:.2f}&times; spread) \u2014 this may be a panorama sweep or '
             f'same-exposure burst rather than a real bracket. A keeper was picked anyway because '
             f'tie-break is turned on; double-check this set before applying.</div>'
@@ -1794,7 +1836,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             checked = "checked" if burst.resolution == "archive_best" else ""
             burst_blocks.append(f"""
             <div class="bracket-set">
-              <h3>{len(burst.frames)} frames shot close together, exposure barely varies
+              <h3>{len(burst.frames)} frames shot close together, not a bracket
                 ({burst.spread_ratio:.2f}&times; spread)</h3>
               <div class="excluded-note">Grouped by timing, but this isn\u2019t a confident exposure bracket \u2014
                 probably a panorama sweep or a same-framing safety burst. A keeper is proposed above
@@ -1834,6 +1876,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "f_number": fr.f_number,
             "iso": fr.iso,
             "capture_time": fr.capture_time,
+            "width": fr.width,
+            "height": fr.height,
             "content_hash": fr.content_hash,
         }
         for fr in all_scored_frames
