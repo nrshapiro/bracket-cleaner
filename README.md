@@ -183,8 +183,12 @@ preview must be at least `MIN_BRACKET_SPREAD_RATIO` (2.5x) brighter
 than its darkest. A group that doesn't pass is left
 completely untouched — nothing in it is ever marked "move" — and shown
 in the report under its own heading ("left alone — likely panorama or
-burst") so you can confirm that's actually what it is. If you want to
-flip one, do it manually in `_bracket_decisions.json`.
+burst") so you can confirm that's actually what it is. To
+archive some of it, tick **Accept the proposal**, or tick the individual
+frames you want moved. Your choice is kept through rescans. Each frame shows
+its sharpness and clipping, and clicking a thumbnail enlarges it. When the
+camera settings match across a group, the proposed keep is simply the
+sharpest frame.
 
 Sometimes a close-exposure group does have an obvious best frame by eye
 (a slightly different cloud pattern, a better moment of light) even

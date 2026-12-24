@@ -886,6 +886,11 @@ def choose_keeper(frames, recoverable_clip_pct: float):
     the keeper was picked close to arbitrarily, with sharpness -- despite
     being scored on every frame -- never once considered."""
     within_budget = [fr for fr in frames if fr.clip_hi_pct <= recoverable_clip_pct]
+    stops = exposure_stops(frames)
+    if within_budget and stops is not None and max(stops) - min(stops) <= SAME_EXPOSURE_STOPS:
+        # Same camera settings: a brightness difference comes from framing or
+        # light, not from a better exposure, so only sharpness decides.
+        return max(within_budget, key=lambda fr: fr.sharpness)
     if within_budget:
         best = max(fr.mean_brightness for fr in within_budget)
         tied = [fr for fr in within_budget if best - fr.mean_brightness <= BRIGHTNESS_TIE_BAND]
@@ -978,12 +983,20 @@ def carry_forward_excluded_resolutions(result: ScanResult, previous: dict) -> in
     prev_by_frameset = {}
     for b in previous.get("excluded_bursts", []):
         key = frozenset(fr["path"] for fr in b.get("frames", []))
-        prev_by_frameset[key] = b.get("resolution")
+        prev_by_frameset[key] = b
 
     n_overridden = 0
     for burst in result.excluded_bursts:
         key = frozenset(fr.path.name for fr in burst.frames)
-        prior = prev_by_frameset.get(key)
+        previous_burst = prev_by_frameset.get(key, {})
+        prior = previous_burst.get("resolution")
+        # In an approved group the per-frame actions are your picks. In a
+        # "leave_alone" group they are only proposals, so use the fresh ones.
+        if prior == "archive_best":
+            actions = {fr["path"]: fr.get("action") for fr in previous_burst.get("frames", [])}
+            for fr in burst.frames:
+                if actions.get(fr.path.name) in ("keep", "move"):
+                    fr.action = actions[fr.path.name]
         if prior in ("leave_alone", "archive_best") and prior != burst.resolution:
             burst.resolution = prior
             n_overridden += 1
@@ -1348,12 +1361,25 @@ REPORT_SCRIPT = """
     });
     const burstByIndex = {};
     (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
-    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+    document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
       const burst = burstByIndex[parseInt(cb.dataset.burst, 10)];
-      if (burst) cb.checked = burst.resolution === 'archive_best';
+      const frame = burst && burst.frames.find(function (f) { return f.path === cb.dataset.path; });
+      if (frame) cb.checked = burst.resolution === 'archive_best' && frame.action === 'move';
     });
+    syncBurstToggles();
     const skipCb = document.getElementById('skip-folder-checkbox');
     if (skipCb) skipCb.checked = !!decisions.skip_folder;
+  }
+
+  function burstBoxes(burst) {
+    return Array.from(document.querySelectorAll('.burst-frame-checkbox[data-burst="' + burst + '"]'));
+  }
+
+  // The group box is ticked whenever any of its frames is.
+  function syncBurstToggles() {
+    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+      cb.checked = burstBoxes(cb.dataset.burst).some(function (f) { return f.checked; });
+    });
   }
 
   function recompute() {
@@ -1367,10 +1393,10 @@ REPORT_SCRIPT = """
           count += 1;
         }
       });
-      document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
+      document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
         if (cb.checked) {
-          bytes += parseInt(cb.dataset.bytes, 10) || 0;
-          count += parseInt(cb.dataset.count, 10) || 0;
+          bytes += parseInt(cb.dataset.size, 10) || 0;
+          count += 1;
         }
       });
     }
@@ -1386,7 +1412,41 @@ REPORT_SCRIPT = """
     cb.addEventListener('change', recompute);
   });
   document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
-    cb.addEventListener('change', recompute);
+    cb.addEventListener('change', function () {
+      burstBoxes(cb.dataset.burst).forEach(function (f) {
+        f.checked = cb.checked && f.dataset.proposed === 'move';
+      });
+      recompute();
+    });
+  });
+  document.querySelectorAll('.burst-frame-checkbox').forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      syncBurstToggles();
+      recompute();
+    });
+  });
+
+  // Click a thumbnail to see it larger; click again (or Esc) to close.
+  let overlay = null;
+  function closeOverlay() {
+    if (overlay) { overlay.remove(); overlay = null; }
+  }
+  document.querySelectorAll('.frame img').forEach(function (img) {
+    img.style.cursor = 'zoom-in';
+    img.addEventListener('click', function () {
+      overlay = document.createElement('div');
+      overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;'
+        + 'align-items:center;justify-content:center;z-index:10;cursor:zoom-out';
+      const big = document.createElement('img');
+      big.src = img.src;
+      big.style.cssText = 'height:95vh;max-width:95vw;object-fit:contain';
+      overlay.appendChild(big);
+      overlay.addEventListener('click', closeOverlay);
+      document.body.appendChild(overlay);
+    });
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') closeOverlay();
   });
   const skipCbInit = document.getElementById('skip-folder-checkbox');
   if (skipCbInit) skipCbInit.addEventListener('change', recompute);
@@ -1444,9 +1504,17 @@ REPORT_SCRIPT = """
     });
     const burstByIndex = {};
     (decisions.excluded_bursts || []).forEach(function (b) { burstByIndex[b.burst] = b; });
-    document.querySelectorAll('.burst-resolution-checkbox').forEach(function (cb) {
-      const burst = burstByIndex[parseInt(cb.dataset.burst, 10)];
-      if (burst) burst.resolution = cb.checked ? 'archive_best' : 'leave_alone';
+    Object.keys(burstByIndex).forEach(function (index) {
+      const burst = burstByIndex[index];
+      const boxes = burstBoxes(index);
+      if (!boxes.length) return;
+      const any = boxes.some(function (cb) { return cb.checked; });
+      burst.resolution = any ? 'archive_best' : 'leave_alone';
+      // With nothing ticked, keep the proposal in the file for next time.
+      boxes.forEach(function (cb) {
+        const frame = burst.frames.find(function (f) { return f.path === cb.dataset.path; });
+        if (frame) frame.action = any ? (cb.checked ? 'move' : 'keep') : cb.dataset.proposed;
+      });
     });
     const skipCb = document.getElementById('skip-folder-checkbox');
     decisions.skip_folder = !!(skipCb && skipCb.checked);
@@ -1656,7 +1724,10 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 "frames": [
                     {
                         "path": str(fr.path.name), "action": fr.action,
+                        "clip_hi_pct": round(fr.clip_hi_pct, 2),
+                        "clip_lo_pct": round(fr.clip_lo_pct, 2),
                         "mean_brightness": round(fr.mean_brightness, 1),
+                        "sharpness": round(fr.sharpness, 1),
                     }
                     for fr in burst.frames
                 ],
@@ -1666,11 +1737,21 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 is_keeper = fr.action == "keep"
                 border = "#2e7d32" if is_keeper else "#888"
                 label = "proposed KEEP" if is_keeper else "proposed archive"
+                box = "checked" if burst.resolution == "archive_best" and fr.action == "move" else ""
                 thumbs_html += f"""
                 <div class="frame">
                   <img src="{fr.thumb_rel}" style="border:4px solid {border}">
                   <div class="label" style="color:{border}">{label}</div>
-                  <div class="meta">{fr.path.name}<br>brightness {fr.mean_brightness:.0f}</div>
+                  <div class="meta">{fr.path.name}<br>
+                    clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
+                    brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
+                  </div>
+                  <label class="cb-label">
+                    <input type="checkbox" class="burst-frame-checkbox"
+                           data-burst="{burst.index}" data-path="{fr.path.name}"
+                           data-size="{fr.size_bytes}" data-proposed="{fr.action}" {box}>
+                    move to holding
+                  </label>
                 </div>"""
             classification_label = {
                 "panorama_likely": '<b style="color:#64b5f6">looks like a panorama</b> \u2014 scene content '
@@ -1694,10 +1775,11 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 -- use it as a hint, not an answer; judge by the thumbnails yourself.</div>
               <label class="cb-label" style="font-size:.95em;">
                 <input type="checkbox" class="burst-resolution-checkbox"
-                       data-burst="{burst.index}" data-bytes="{move_bytes}" data-count="{move_count}" {checked}>
-                Archive the non-keeper frame(s) in this group ({move_count} file(s), ~{human_size(move_bytes)}) \u2014
-                leave unchecked to keep every frame here untouched
+                       data-burst="{burst.index}" {checked}>
+                Accept the proposal: archive the other {move_count} file(s), ~{human_size(move_bytes)}
               </label>
+              <div class="excluded-note">Or tick frames below to make your own choice.
+                With nothing ticked, every frame here stays.</div>
               <div class="frames">{thumbs_html}</div>
             </div>""")
         excluded_html = "".join(burst_blocks)

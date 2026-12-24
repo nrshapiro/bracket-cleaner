@@ -1715,3 +1715,43 @@ def test_regrouped_set_never_loses_its_keeper_to_old_picks(tmp_path):
     # The same three frames all marked "move" last time was a real choice.
     core.carry_forward_overrides(result, {"sets": [{"frames": old[:3]}]})
     assert [fr.action for fr in frames] == ["move", "move", "move"]
+
+
+def test_matching_settings_pick_on_sharpness_not_brightness():
+    # Real numbers from Blatnick Park RX01852-1855.
+    frames = shots([(56, 0), (74, 0), (60, 0), (65, 0)])
+    for fr, sharp in zip(frames, [139, 169, 190, 173]):
+        fr.sharpness = sharp
+    assert core.choose_keeper(frames, recoverable_clip_pct=5.0) is frames[2]
+
+
+def test_carry_forward_keeps_your_frame_choice_in_an_approved_group():
+    frames = [make_frame(Path(f"g{i}.raf"), i, 50) for i in range(3)]
+    for fr, a in zip(frames, ["keep", "move", "move"]):
+        fr.action = a
+    burst = core.ExcludedBurst(frames=frames, index=1)
+    result = core.ScanResult(folder=Path("."), excluded_bursts=[burst])
+    mine = [{"path": "g0.raf", "action": "move"}, {"path": "g1.raf", "action": "keep"},
+            {"path": "g2.raf", "action": "keep"}]
+
+    # Left alone: the saved actions are only old proposals.
+    core.carry_forward_excluded_resolutions(
+        result, {"excluded_bursts": [{"resolution": "leave_alone", "frames": mine}]})
+    assert [fr.action for fr in frames] == ["keep", "move", "move"]
+
+    core.carry_forward_excluded_resolutions(
+        result, {"excluded_bursts": [{"resolution": "archive_best", "frames": mine}]})
+    assert [fr.action for fr in frames] == ["move", "keep", "keep"]
+    assert burst.resolution == "archive_best"
+
+
+def test_report_gives_each_burst_frame_its_own_box_and_numbers(tmp_path):
+    frames = [make_frame(tmp_path / f"g{i}.raf", i, 50, sharpness=100 + i) for i in range(2)]
+    frames[0].action, frames[1].action = "move", "keep"
+    result = core.ScanResult(folder=tmp_path, excluded_bursts=[core.ExcludedBurst(frames=frames, index=1)])
+    result.html_path = tmp_path / core.REPORT_HTML_NAME
+    result.json_path = tmp_path / core.DECISIONS_JSON_NAME
+    core.build_report(result)
+    html = result.html_path.read_text(encoding="utf-8")
+    assert html.count('type="checkbox" class="burst-frame-checkbox"') == 2
+    assert "sharpness 101" in html and "clip-lo" in html
