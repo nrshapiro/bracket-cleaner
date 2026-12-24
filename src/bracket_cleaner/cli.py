@@ -48,6 +48,11 @@ def main(argv=None) -> int:
              f"(default {core.DEFAULT_SKIP_SLOWER_THAN}; 0 turns the check off)",
     )
     ap.add_argument(
+        "--long-exposures", choices=core.LONG_EXPOSURE_MODES, default="skip",
+        help="What to do with series slower than --skip-slower-than: skip them (default), "
+             "include them, or look at them only",
+    )
+    ap.add_argument(
         "--recoverable-clip", type=float, default=core.DEFAULT_RECOVERABLE_CLIP_PCT,
         help="Clip-highlight pct budget: picks the brightest frame in a set whose clipped-highlight "
              f"area stays within this budget, an ETTR-style pick (default {core.DEFAULT_RECOVERABLE_CLIP_PCT})",
@@ -196,6 +201,7 @@ def main(argv=None) -> int:
         r = core.scan_folder(
             f, args.gap, args.recoverable_clip, progress_cb=print,
             skip_slower_than=args.skip_slower_than,
+            long_exposures=args.long_exposures,
             tiebreak_close_groups=args.tiebreak_close_groups,
             split_on_content_hash=args.split_on_content_change,
             flag_content_hash_mismatch=args.flag_content_mismatch,

@@ -318,12 +318,21 @@ holding folder).
 
 ## Long exposures
 
-A series whose middle shutter speed is slower than 1/4 s is left alone and not
-listed, since that is usually about moving water. Change the limit with "Skip series
-slower than" (`--skip-slower-than`); 0 turns it off.
+A series whose middle shutter speed is slower than 1/4 s counts as a long
+exposure, usually moving water. "Long exposures" (`--long-exposures`) chooses
+Skip (default, left alone and not listed), Include, or Only. The limit is
+adjustable (`--skip-slower-than`). Apply one pass before running another, since
+a new scan replaces the folder's earlier report.
 
 The gap between frames allows for the shutter time and long-exposure noise
 reduction, so slow brackets stay together.
+
+## Reviewing
+
+Each frame shows shutter speed, aperture and ISO. Click one to fit it to the
+screen, and click again for the full size of the camera's embedded preview. A
+set where a darker frame is over 30% sharper than the pick is listed under
+"Your call".
 
 ## For development
 

@@ -19,7 +19,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QTextEdit, QVBoxLayout, QWidget,
 )
@@ -48,9 +48,11 @@ class ScanWorker(QObject):
                  split_on_content_hash: bool = False,
                  flag_content_hash_mismatch: bool = False, archive_pairs=(),
                  apply_after: bool = False,
-                 skip_slower_than: float = core.DEFAULT_SKIP_SLOWER_THAN):
+                 skip_slower_than: float = core.DEFAULT_SKIP_SLOWER_THAN,
+                 long_exposures: str = "skip"):
         super().__init__()
         self.skip_slower_than = skip_slower_than
+        self.long_exposures = long_exposures
         self.apply_after = apply_after
         self.apply_results = []
         self.log_path = None
@@ -82,6 +84,7 @@ class ScanWorker(QObject):
                     flag_content_hash_mismatch=self.flag_content_hash_mismatch,
                     hold_doubtful=self.apply_after,
                     skip_slower_than=self.skip_slower_than,
+                    long_exposures=self.long_exposures,
                 )
                 if r.skipped:
                     skipped_count += 1
@@ -320,19 +323,29 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 0)  # indeterminate while running
         self.progress_bar.setVisible(False)
 
+        saved_limit = float(last.get("skip_slower_than", core.DEFAULT_SKIP_SLOWER_THAN))
+        self.long_combo = QComboBox()
+        for label, mode in (("Skip", "skip"), ("Include", "include"), ("Only", "only")):
+            self.long_combo.addItem(label, mode)
+        # 1.10.0 turned the check off with a limit of 0; that is "Include" now.
+        saved_mode = last.get("long_exposures", "skip" if saved_limit > 0 else "include")
+        self.long_combo.setCurrentIndex(max(0, self.long_combo.findData(saved_mode)))
+        self.long_combo.setToolTip(
+            "Series with long shutter speeds (usually moving water). Skip leaves them alone and "
+            "unlisted. Only reviews just those. Apply one pass before running the other: a new "
+            "scan replaces the folder's earlier report."
+        )
         self.slow_spin = QDoubleSpinBox()
-        self.slow_spin.setRange(0.0, 60.0)
-        self.slow_spin.setSingleStep(0.25)
+        self.slow_spin.setRange(0.01, 60.0)
+        self.slow_spin.setSingleStep(0.05)
         self.slow_spin.setDecimals(2)
         self.slow_spin.setSuffix(" s")
-        self.slow_spin.setSpecialValueText("Off")
-        self.slow_spin.setValue(float(last.get("skip_slower_than", core.DEFAULT_SKIP_SLOWER_THAN)))
-        self.slow_spin.setToolTip(
-            "A series whose middle shutter speed is longer than this is left alone and not "
-            "listed, because long exposures are usually about moving water. 0 turns it off."
-        )
+        self.slow_spin.setValue(saved_limit if saved_limit > 0 else core.DEFAULT_SKIP_SLOWER_THAN)
+        self.slow_spin.setToolTip("A series is a long exposure if its middle shutter speed is slower than this.")
         slow_row = QHBoxLayout()
-        slow_row.addWidget(QLabel("Skip series slower than:"))
+        slow_row.addWidget(QLabel("Long exposures:"))
+        slow_row.addWidget(self.long_combo)
+        slow_row.addWidget(QLabel("slower than:"))
         slow_row.addWidget(self.slow_spin)
         slow_row.addStretch()
 
@@ -438,6 +451,7 @@ class MainWindow(QMainWindow):
         config.save_config(
             source=str(folder), recurse=recurse, gap=gap,
             skip_slower_than=self.slow_spin.value(),
+            long_exposures=self.long_combo.currentData(),
             recoverable_clip=clip, holding_folder=holding,
             tiebreak_close_groups=tiebreak,
             split_on_content_hash=split_content,
@@ -481,7 +495,8 @@ class MainWindow(QMainWindow):
         self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content,
                                  archive_pairs=pairs,
                                  apply_after=apply_after,
-                                 skip_slower_than=self.slow_spin.value())
+                                 skip_slower_than=self.slow_spin.value(),
+                                 long_exposures=self.long_combo.currentData())
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)

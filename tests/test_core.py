@@ -1878,3 +1878,52 @@ def test_scan_leaves_slow_series_alone(tmp_path, monkeypatch):
 def test_old_canon_crw_files_are_found(tmp_path):
     touch(tmp_path / "a.CRW")
     assert [p.name for p in core.find_raw_files(tmp_path)[0]] == ["a.CRW"]
+
+
+def test_settings_text():
+    fr = make_frame(Path("a.raf"), 0, 100)
+    fr.exposure_time, fr.f_number, fr.iso = 0.0125, 5.0, 200.0
+    assert core.settings_text(fr) == "1/80 s &middot; f/5 &middot; ISO 200"
+    fr.exposure_time, fr.f_number = 2.5, None
+    assert core.settings_text(fr) == "2.5 s &middot; ISO 200"
+
+
+def test_long_exposure_modes_and_blurred_pick_is_held(tmp_path, monkeypatch):
+    frames = {}
+    specs = [("a.raf", 0.0125, 100, 300.0), ("b.raf", 0.05, 190, 100.0), ("c.raf", 0.003125, 50, 500.0)]
+    for i, (name, t, bright, sharp) in enumerate(specs):
+        fr = make_frame(touch(tmp_path / name), mtime=i, brightness=bright)
+        fr.exposure_time, fr.sharpness = t, sharp
+        frames[name] = fr
+    monkeypatch.setattr(core, "score_frame", lambda p, **k: frames[p.name])
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {})
+    only = core.scan_folder(tmp_path, long_exposures="only")
+    assert not only.bracket_sets and only.n_fast_series == 1
+    plain = core.scan_folder(tmp_path)
+    (bset,) = plain.bracket_sets
+    assert bset.held and bset.suggested == "b.raf"
+    assert all(fr.action == "keep" for fr in bset.frames)
+    assert "may be blurred" in plain.html_path.read_text(encoding="utf-8")
+
+
+def test_rescan_keeps_the_large_preview(tmp_path, monkeypatch):
+    touch(tmp_path / "a.raf")
+    calls = []
+
+    def fake(p, **k):
+        calls.append(p)
+        fr = make_frame(p, mtime=p.stat().st_mtime, brightness=100)
+        fr.size_bytes = p.stat().st_size
+        fr.width, fr.height, fr.preview = 60, 40, core.Image.new("RGB", (60, 40))
+        return fr, core.Image.new("RGB", (6, 4))
+
+    monkeypatch.setattr(core, "score_frame", fake)
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {})
+    core.scan_folder(tmp_path)
+    large = tmp_path / core.THUMBS_DIR_NAME / "a.large.thumb"
+    assert large.exists()
+    core.scan_folder(tmp_path)
+    assert len(calls) == 1
+    large.unlink()
+    core.scan_folder(tmp_path)
+    assert len(calls) == 2 and large.exists()

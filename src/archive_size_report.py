@@ -169,6 +169,7 @@ def _score_one_no_write(path: Path, exif: Optional[dict]):
     result = core.score_frame(path, focal_length_mm=(exif or {}).get("focal_length_mm"))
     fr = result[0] if isinstance(result, tuple) else result
     core._set_exposure(fr, exif)
+    fr.preview = None    # not needed; don't hold every picture
     return fr
 
 

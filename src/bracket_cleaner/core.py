@@ -164,6 +164,10 @@ DEFAULT_GAP_SECONDS = 6.0
 # A series whose middle shutter speed is slower than this is left alone: long
 # exposures are a choice about movement (water), not exposure bracketing. 0 = off.
 DEFAULT_SKIP_SLOWER_THAN = 0.25
+# What a scan does with series slower than that: "skip" them, "include" them
+# with the rest, or look at them "only".
+LONG_EXPOSURE_MODES = ("skip", "include", "only")
+LARGE_SUFFIX = ".large"
 DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
 DEFAULT_HOLDING_FOLDER = "_BracketCulls"
 
@@ -226,6 +230,8 @@ class Frame:
     clip_hi_pct: float = 0.0
     clip_lo_pct: float = 0.0
     thumb_rel: str = ""
+    large_rel: str = ""     # full-size copy of the preview, for click-to-enlarge
+    preview: object = field(default=None, repr=False, compare=False)    # held only until saved
     action: str = "move"          # "keep" or "move" -- default until scored
     reason: str = ""
     orientation: str = "landscape"   # "landscape" or "portrait" -- see score_frame
@@ -262,6 +268,34 @@ class BracketSet:
     # the filename the picker would have kept.
     held: bool = False
     suggested: str = ""
+    sharper_darker: bool = False    # see darker_frame_is_sharper
+
+
+# A darker frame normally reads less sharp than a brighter one, so one reading
+# this much sharper than the pick suggests the pick is blurred.
+SHARPER_DARKER_RATIO = 1.3
+
+
+def darker_frame_is_sharper(frames, keeper) -> bool:
+    stops = exposure_stops(frames)
+    if stops is None or keeper.sharpness <= 0:
+        return False
+    mine = stops[frames.index(keeper)]
+    return any(mine - s > SAME_EXPOSURE_STOPS and fr.sharpness > SHARPER_DARKER_RATIO * keeper.sharpness
+               for fr, s in zip(frames, stops))
+
+
+def settings_text(fr) -> str:
+    """Shutter speed, aperture and ISO for the report; unknown ones are left out."""
+    parts = []
+    t = fr.exposure_time
+    if t:
+        parts.append(f"1/{round(1 / t)} s" if t < 0.3 else f"{round(t, 1):g} s")
+    if fr.f_number:
+        parts.append(f"f/{round(fr.f_number, 1):g}")
+    if fr.iso:
+        parts.append(f"ISO {fr.iso:g}")
+    return " &middot; ".join(parts)
 
 
 def hold_reason(bset: BracketSet) -> str:
@@ -272,6 +306,8 @@ def hold_reason(bset: BracketSet) -> str:
         return "Did not pass the bracket test: it may be a panorama or burst."
     if bset.content_hash_flag:
         return "The frames may show different scenes."
+    if bset.sharper_darker:
+        return "A darker frame is much sharper, so the pick may be blurred."
     return ""
 
 
@@ -325,6 +361,7 @@ class ScanResult:
     # have RAW files -- they were simply never looked at).
     skipped: bool = False
     n_slow_series: int = 0    # series left alone for their long shutter speeds
+    n_fast_series: int = 0    # series left alone by a long-exposures-only scan
 
     @property
     def n_hard(self) -> int:
@@ -758,6 +795,7 @@ def score_frame(path: Path, focal_length_mm: Optional[float] = None):
 
     small = img.copy()
     small.thumbnail(THUMB_SIZE)
+    f.preview = img
     return f, small
 
 
@@ -1149,6 +1187,7 @@ def scan_folder(
     flag_content_hash_mismatch: bool = False,
     hold_doubtful: bool = False,
     skip_slower_than: float = DEFAULT_SKIP_SLOWER_THAN,
+    long_exposures: str = "skip",
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
@@ -1212,12 +1251,15 @@ def scan_folder(
     def _cache_hit(p: Path, st) -> Optional[dict]:
         thumb_path = thumbs_dir / f"{p.stem}{THUMB_EXT}"
         cached = frame_cache.get(p.name)
+        large_path = thumbs_dir / f"{p.stem}{LARGE_SUFFIX}{THUMB_EXT}"
         if (
             cached
             and "width" in cached    # older entries have no dimensions
             and cached.get("mtime") == st.st_mtime
             and cached.get("size_bytes") == st.st_size
             and thumb_path.exists()
+            and "has_large" in cached
+            and (not cached["has_large"] or large_path.exists())
         ):
             return cached
         return None
@@ -1263,6 +1305,8 @@ def scan_folder(
             )
             _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
+            if cached.get("has_large"):
+                fr.large_rel = f"{THUMBS_DIR_NAME}/{p.stem}{LARGE_SUFFIX}{THUMB_EXT}"
             return fr
         exif = exif_map.get(p.name)
         scored_result = score_frame(p, focal_length_mm=(exif or {}).get("focal_length_mm"))
@@ -1270,6 +1314,11 @@ def scan_folder(
             fr, small_img = scored_result
             small_img.save(thumb_path, format="JPEG", quality=85)
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
+            if fr.preview is not None:
+                large_name = f"{p.stem}{LARGE_SUFFIX}{THUMB_EXT}"
+                fr.preview.save(thumbs_dir / large_name, format="JPEG", quality=85)
+                fr.large_rel = f"{THUMBS_DIR_NAME}/{large_name}"
+                fr.preview = None
         else:
             fr = scored_result
         _set_exposure(fr, exif)
@@ -1289,9 +1338,14 @@ def scan_folder(
             singles.extend(g)
             continue
 
-        if is_slow_series(g, skip_slower_than):
+        slow = is_slow_series(g, skip_slower_than)
+        if slow and long_exposures == "skip":
             singles.extend(g)    # kept, and never listed for review
             result.n_slow_series += 1
+            continue
+        if not slow and long_exposures == "only" and skip_slower_than > 0:
+            singles.extend(g)
+            result.n_fast_series += 1
             continue
 
         brightest_val = max(fr.mean_brightness for fr in g)
@@ -1337,6 +1391,7 @@ def scan_folder(
         for fr in g:
             fr.action = "keep" if fr is keeper else "move"
 
+        bset.sharper_darker = darker_frame_is_sharper(g, keeper)
         bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
 
         if flag_content_hash_mismatch and len(g) > 1:
@@ -1358,7 +1413,15 @@ def scan_folder(
     n_overridden = carry_forward_overrides(result, existing) if existing else 0
     n_resolutions_kept = carry_forward_excluded_resolutions(result, existing) if existing else 0
 
-    if hold_doubtful:
+    # A doubtful set is held for review by Scan and Apply; a possibly blurred
+    # pick is held by a plain scan too. A long-exposures-only pass is for
+    # reviewing, so Scan and Apply holds all of it.
+    def _should_hold(bset):
+        if hold_doubtful:
+            return long_exposures == "only" or bool(hold_reason(bset))
+        return bset.sharper_darker
+
+    if any(_should_hold(b) for b in bracket_sets):
         reviewed = {
             fr["path"]
             for s in (existing or {}).get("sets", [])
@@ -1366,7 +1429,7 @@ def scan_folder(
             for fr in s.get("frames", [])
         }
         for bset in bracket_sets:
-            if hold_reason(bset) and not any(fr.path.name in reviewed for fr in bset.frames):
+            if _should_hold(bset) and not any(fr.path.name in reviewed for fr in bset.frames):
                 bset.held = True
                 for fr in bset.frames:
                     if fr.action == "keep":
@@ -1383,6 +1446,8 @@ def scan_folder(
             override_note += f", kept {n_resolutions_kept} previous pano/burst decision(s)"
         if result.n_slow_series:
             excluded_note += f", {result.n_slow_series} long-exposure series skipped"
+        if result.n_fast_series:
+            excluded_note += f", {result.n_fast_series} faster series skipped"
         progress_cb(
             f"{folder}: {len(bracket_sets)} bracket set(s), {len(singles)} file(s) left alone"
             f"{excluded_note}{override_note}"
@@ -1524,7 +1589,8 @@ REPORT_SCRIPT = """
     });
   });
 
-  // Click a thumbnail to see it larger; click again (or Esc) to close.
+  // Click a thumbnail to fit it to the screen, click the picture again for
+  // full size (scroll to look around). Click outside it, or Esc, to close.
   let overlay = null;
   function closeOverlay() {
     if (overlay) { overlay.remove(); overlay = null; }
@@ -1534,10 +1600,22 @@ REPORT_SCRIPT = """
     img.addEventListener('click', function () {
       overlay = document.createElement('div');
       overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;'
-        + 'align-items:center;justify-content:center;z-index:10;cursor:zoom-out';
+        + 'overflow:auto;z-index:10;cursor:zoom-out';
       const big = document.createElement('img');
-      big.src = img.src;
-      big.style.cssText = 'height:95vh;max-width:95vw;object-fit:contain';
+      const fitted = 'margin:auto;max-height:95vh;max-width:95vw;cursor:zoom-in';
+      big.src = img.dataset.large || img.src;
+      big.style.cssText = fitted;
+      let full = false;
+      big.addEventListener('click', function (e) {
+        e.stopPropagation();
+        const x = e.offsetX / big.clientWidth, y = e.offsetY / big.clientHeight;
+        full = !full;
+        big.style.cssText = full ? 'margin:auto;max-width:none;flex:none;align-self:flex-start;cursor:zoom-out' : fitted;
+        if (full) {
+          overlay.scrollLeft = x * big.clientWidth - overlay.clientWidth / 2;
+          overlay.scrollTop = y * big.clientHeight - overlay.clientHeight / 2;
+        }
+      });
       overlay.appendChild(big);
       overlay.addEventListener('click', closeOverlay);
       document.body.appendChild(overlay);
@@ -1736,9 +1814,10 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             )
             thumbs_html += f"""
             <div class="frame">
-              <img src="{fr.thumb_rel}" style="border:4px solid {border}">
+              <img src="{fr.thumb_rel}" data-large="{fr.large_rel}" style="border:4px solid {border}">
               <div class="label" style="color:{border}">{label}</div>
               <div class="meta">{fr.path.name}<br>
+                {settings_text(fr)}<br>
                 clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
                 brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}{orientation_note}
               </div>
@@ -1750,6 +1829,11 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
               </label>
             </div>"""
 
+        sharp_note = (
+            '<div class="hard-note">A darker frame is much sharper than the suggested pick, '
+            'so the pick may be blurred. Click the frames to compare.</div>'
+            if bset.sharper_darker else ""
+        )
         merged_note = (
             f'<div class="merged-note">Merged output already exists: '
             f'<b>{bset.merged_file.name}</b> (kept alongside the best individual frame)</div>'
@@ -1791,6 +1875,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
           {merged_note}
           {hard_note}
+          {sharp_note}
           {close_exposure_note}
           {content_note}
           {blur_note}
@@ -1838,9 +1923,10 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 box = "checked" if burst.resolution == "archive_best" and fr.action == "move" else ""
                 thumbs_html += f"""
                 <div class="frame">
-                  <img src="{fr.thumb_rel}" style="border:4px solid {border}">
+                  <img src="{fr.thumb_rel}" data-large="{fr.large_rel}" style="border:4px solid {border}">
                   <div class="label" style="color:{border}">{label}</div>
                   <div class="meta">{fr.path.name}<br>
+                    {settings_text(fr)}<br>
                     clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
                     brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
                   </div>
@@ -1904,6 +1990,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "width": fr.width,
             "height": fr.height,
             "content_hash": fr.content_hash,
+            "has_large": bool(fr.large_rel),
         }
         for fr in all_scored_frames
     }
