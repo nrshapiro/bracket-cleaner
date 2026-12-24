@@ -1769,3 +1769,22 @@ def test_exiftool_runs_without_opening_a_console_window(tmp_path, monkeypatch):
     monkeypatch.setattr(core.subprocess, "run", fake_run)
     core.read_exif_batch([touch(tmp_path / "a.raf")])
     assert seen["creationflags"] == 0x08000000
+
+
+def test_grouping_uses_capture_time_not_file_date():
+    # Processed together (same file date) but taken minutes apart.
+    frames = [make_frame(Path(f"p{i}.dng"), 1000.0 + i, 100) for i in range(3)]
+    for fr, taken in zip(frames, [0.0, 300.0, 600.0]):
+        fr.capture_time = taken
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [1, 1, 1]
+    # Taken together but copied at different times.
+    for i, fr in enumerate(frames):
+        fr.mtime, fr.capture_time = i * 500.0, 50.0 + i
+    assert [len(g) for g in core.group_into_sets(frames, gap_seconds=6.0)] == [3]
+
+
+def test_parse_capture_time():
+    a = core.parse_capture_time("2006:01:01 14:30:05")
+    assert core.parse_capture_time("2006:01:01 14:30:07", "50") - a == pytest.approx(2.5)
+    assert core.parse_capture_time(None) is None
+    assert core.parse_capture_time("0000:00:00 00:00:00") is None

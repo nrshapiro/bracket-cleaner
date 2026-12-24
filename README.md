@@ -171,6 +171,9 @@ alongside it — only the other raw frames in that set move to holding.
 Frames shot close together in time aren't always a bracket — a panorama
 sweep or a continuous burst can land in the same time window.
 
+"Close together" is judged by the capture time recorded in the photo, not the
+file's date, which copying or processing can change.
+
 A time-clustered group becomes a bracket set when its recorded exposure
 (shutter speed, aperture and ISO, read with exiftool) differs by at least
 0.5 stop **and** the frames given more exposure actually look brighter. The

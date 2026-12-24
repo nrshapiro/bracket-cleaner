@@ -225,6 +225,7 @@ class Frame:
     exposure_time: Optional[float] = None     # seconds, from EXIF
     f_number: Optional[float] = None          # None/0 with a manual lens
     iso: Optional[float] = None
+    capture_time: Optional[float] = None      # EXIF DateTimeOriginal, see parse_capture_time
     content_hash: int = 0          # see content_hash_of -- 0 before scoring
 
 
@@ -524,6 +525,20 @@ def _find_exiftool() -> Optional[str]:
     return shutil.which("exiftool")
 
 
+def parse_capture_time(value, subsec=None) -> Optional[float]:
+    """EXIF DateTimeOriginal ("2006:01:01 14:30:05") as a number of seconds,
+    or None if missing or unreadable."""
+    try:
+        when = datetime.strptime(str(value)[:19], "%Y:%m:%d %H:%M:%S")
+        seconds = when.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    digits = str(subsec).strip() if subsec is not None else ""
+    if digits.isdigit():
+        seconds += float("0." + digits)
+    return seconds
+
+
 def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
     """Read EXIF FocalLength and the exposure settings (ExposureTime,
     FNumber, ISO) for many files in a single exiftool call, keyed by
@@ -564,6 +579,7 @@ def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
             argfile_path = argfile.name
         proc = subprocess.run(
             [exe, "-j", "-n", "-FocalLength", "-ExposureTime", "-FNumber", "-ISO",
+             "-DateTimeOriginal", "-SubSecTimeOriginal",
              "-@", argfile_path],
             capture_output=True, text=True, timeout=120,
             # Without this the windowed Windows app opens a console window
@@ -581,6 +597,8 @@ def read_exif_batch(paths: list[Path]) -> dict[str, dict]:
                              ("f_number", "FNumber"), ("iso", "ISO")):
                 v = entry.get(tag)
                 values[key] = float(v) if isinstance(v, (int, float)) else None
+            values["capture_time"] = parse_capture_time(
+                entry.get("DateTimeOriginal"), entry.get("SubSecTimeOriginal"))
             result[Path(src).name] = values
     except Exception:
         return {}
@@ -797,6 +815,12 @@ def _new_bracket_starts(current: list, fr) -> Optional[bool]:
     return len(seen) >= 3 and seen[-1] - new >= 0.75 * spread
 
 
+def shot_time(fr: Frame) -> float:
+    """When the picture was taken. The file date is only a stand-in for
+    files with no capture time: copying or processing a file can change it."""
+    return fr.capture_time if fr.capture_time is not None else fr.mtime
+
+
 def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):
     """Group raw frames into bracket sets by capture-time proximity, then
     split where the next bracket starts (see _new_bracket_starts) or, without
@@ -817,10 +841,10 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
     shots taken close together in time (see content_hash_of). Off by
     default; experimental -- the threshold hasn't been tuned against real
     shoots yet."""
-    frames_sorted = sorted(raws, key=lambda fr: fr.mtime)
+    frames_sorted = sorted(raws, key=shot_time)
     time_runs, current = [], []
     for fr in frames_sorted:
-        if current and (fr.mtime - current[-1].mtime) > gap_seconds:
+        if current and (shot_time(fr) - shot_time(current[-1])) > gap_seconds:
             time_runs.append(current)
             current = []
         current.append(fr)
@@ -1060,6 +1084,7 @@ def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
         fr.exposure_time = exif["exposure_time"]
         fr.f_number = exif["f_number"]
         fr.iso = exif["iso"]
+        fr.capture_time = exif.get("capture_time")
 
 
 def scan_folder(
@@ -1150,9 +1175,10 @@ def scan_folder(
     stats = {p: p.stat() for p in raws}
     cache_hits = {p: _cache_hit(p, stats[p]) for p in raws}
     cache_miss_paths = [p for p in raws if cache_hits[p] is None]
-    # Cache entries from before 1.7.0 have no exposure settings: read those too.
+    # Older cache entries lack exposure settings or capture time: read those too.
     exif_map = read_exif_batch(
-        [p for p in raws if cache_hits[p] is None or cache_hits[p].get("exposure_time") is None]
+        [p for p in raws if cache_hits[p] is None or cache_hits[p].get("exposure_time") is None
+         or cache_hits[p].get("capture_time") is None]
     )
 
     def _score_one(p: Path):
@@ -1173,6 +1199,7 @@ def scan_folder(
                 exposure_time=cached.get("exposure_time"),
                 f_number=cached.get("f_number"),
                 iso=cached.get("iso"),
+                capture_time=cached.get("capture_time"),
             )
             _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
@@ -1806,6 +1833,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "exposure_time": fr.exposure_time,
             "f_number": fr.f_number,
             "iso": fr.iso,
+            "capture_time": fr.capture_time,
             "content_hash": fr.content_hash,
         }
         for fr in all_scored_frames
