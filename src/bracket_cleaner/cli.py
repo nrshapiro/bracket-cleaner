@@ -98,15 +98,8 @@ def main(argv=None) -> int:
              "so review the report's flagged 'close-exposure' sets before applying",
     )
     ap.add_argument(
-        "--split-on-content-change", action="store_true",
-        help="Experimental: also split a group the moment two adjacent frames look like different "
-             "scenes entirely (not just a different exposure), using a cheap scene-similarity hash. "
-             "Not yet tuned against real shoots -- verify the results before relying on it.",
-    )
-    ap.add_argument(
-        "--flag-content-mismatch", action="store_true",
-        help="Experimental: leave every group intact, but flag one in the report if any two of its "
-             "frames look like different scenes -- a hint to double-check it, nothing is changed.",
+        "--min-step", type=float, default=core.DEFAULT_MIN_STEP,
+        help="Smallest step in stops between the exposures of a bracket (default %(default)s)",
     )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
@@ -203,8 +196,7 @@ def main(argv=None) -> int:
             skip_slower_than=args.skip_slower_than,
             long_exposures=args.long_exposures,
             tiebreak_close_groups=args.tiebreak_close_groups,
-            split_on_content_hash=args.split_on_content_change,
-            flag_content_hash_mismatch=args.flag_content_mismatch,
+            min_step=args.min_step,
         )
         if r.skipped:
             skipped_scan_count += 1

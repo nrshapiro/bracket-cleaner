@@ -108,7 +108,7 @@ Photos).
 
 **Scan and Apply** does steps 1 and 3 in one click. The report is still
 written. Panorama/burst groups stay put, and so do doubtful sets (high
-dynamic range, or flagged by the close-exposure or scene options); both are
+dynamic range, or flagged by the close-exposure option); both are
 listed under "Your call" at the top of the report.
 
 4. **Rescan safely.** Re-running Scan on a folder you've already
@@ -177,8 +177,9 @@ file's date, which copying or processing can change.
 A time-clustered group becomes a bracket set only when, going by the recorded
 shutter speed, aperture and ISO (read with exiftool):
 
-- there are **at least three different exposure settings**, and
-- they differ by **at least 0.5 stop** from darkest to brightest.
+- there are **at least three exposures**, each
+- **at least about half a stop** from the next ("Min. step"; 0.4 is allowed
+  for shutter-speed rounding).
 
 Preview brightness can only veto: frames given more exposure must not look
 darker. All frames must also come from the same camera, with the same pixel
@@ -186,12 +187,9 @@ dimensions and orientation. `.dng` files are not scanned (merged `-HDR.dng` /
 `-Pano.dng` outputs are still noted). Without readable camera settings, nothing
 is treated as a bracket.
 
-A group that doesn't pass is left
-completely untouched — nothing in it is ever marked "move" — and shown
-in the report under its own heading ("left alone — likely panorama or
-burst") so you can confirm that's actually what it is. To
-archive some of it, tick **Accept the proposal**, or tick the individual
-frames you want moved. Your choice is kept through rescans. Each frame shows
+A group that doesn't pass is left untouched unless you choose otherwise: it is
+listed on the "Panos and bursts" tab, where ticking the frames to keep moves the
+rest. Your choice is kept through rescans. Each frame shows
 its sharpness and clipping, and clicking a thumbnail enlarges it. When the
 camera settings match across a group, the proposed keep is simply the
 sharpest frame.
@@ -278,22 +276,6 @@ file whose modification time and size haven't changed since the last
 scan (and whose thumbnail is still on disk) — only files that are new
 or have actually changed get re-scored.
 
-### Experimental: scene-content checks
-
-Two independent, off-by-default checks compare a cheap scene-similarity
-signature between adjacent frames, to catch the case where two visually
-unrelated shots get grouped together purely because they were taken
-close together in time with similar exposure:
-
-- `--split-on-content-change` cuts a new group the moment two adjacent
-  frames look like different scenes.
-- `--flag-content-mismatch` leaves every group intact, but flags one in
-  the report if any two of its frames look too different — a prompt to
-  double-check it, nothing is changed automatically.
-
-Both are available as checkboxes in the GUI too. Neither has been
-tuned against real shoots yet — try them and see.
-
 ### Command line
 
 ```
@@ -336,13 +318,20 @@ The report has three tabs:
 
 - **Brackets**: confident picks, already ticked "keep". The rest move on Apply.
 - **Your call**: brackets with a doubt (high dynamic range, a darker frame over
-  30% sharper than the pick, mixed scenes). Nothing moves until you choose.
+  30% sharper than the pick). Nothing moves until you choose.
 - **Panos and bursts**: groups that aren't brackets. Nothing moves until you choose.
 
 Tick the frames to keep and the rest of that group moves. With nothing ticked,
 the whole group stays. **Move all** is the only way to move a whole group.
-**Apply Moves** lets you choose which tabs to apply; Scan and Apply applies only
-Brackets.
+To apply, tick the tabs you want next to **Apply Moves** (all start unticked,
+and clear again afterward). Scan and Apply applies only Brackets.
+
+A set that already has a merged `-HDR` or `-Pano` file shows it in a panel on
+the right. Merged files are never moved.
+
+A bracket needs three exposures at least a half stop apart
+("Min. step", `--min-step`). The folder box keeps a drop-down of folders with
+the dates they were last scanned and applied.
 
 ## For development
 

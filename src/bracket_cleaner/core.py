@@ -73,7 +73,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 import rawpy
-from PIL import Image
+from PIL import Image, ImageOps
 
 RAW_EXTS = {".raf", ".nef", ".cr2", ".cr3", ".arw", ".orf", ".rw2",
             ".crw", ".mrw", ".nrw", ".pef", ".srw"}   # no .dng: not used for bracketing
@@ -127,15 +127,14 @@ HDR_RATIO_THRESH = 0.5
 # left untouched instead of having a "best" frame picked from it -- see
 # ExcludedBurst.
 MIN_BRACKET_SPREAD_RATIO = 2.5
-# Neil's rules: a bracket has at least this many different exposure settings,
-# differing by at least MIN_EXPOSURE_SPREAD_STOPS from darkest to brightest.
+# Neil's rules: a bracket has at least this many different exposures, each at
+# least a minimum step (default 1/2 stop) from the next, judged from the camera
+# settings. The preview brightness must move with them (an auto-exposure
+# panorama changes settings to keep brightness level).
 MIN_BRACKET_EXPOSURES = 3
-# When EXIF exposure settings are readable for every frame in a group, they
-# decide instead of the ratio above: the settings must differ by at least
-# MIN_EXPOSURE_SPREAD_STOPS and the preview brightness must move with them
-# (an auto-exposure panorama changes settings to keep brightness level).
-# 0.5 lets 2/3, 3/4 and 1 stop brackets through; 1/3 stop jitter stays out.
-MIN_EXPOSURE_SPREAD_STOPS = 0.5
+DEFAULT_MIN_STEP = 0.5
+# Cameras round shutter speeds, so a nominal 1/2 stop can read as 0.47.
+STEP_TOLERANCE = 0.1
 # Preview brightness must grow by at least 2 ** (spread / this) across the
 # set. A plain gamma 2.2 rendering gives 2.2; 5 allows for flat tone curves
 # and clipped highlights.
@@ -194,26 +193,10 @@ ORIENTATION_ROTATE_FOR_FLIP = {
     6: Image.Transpose.ROTATE_270,
 }
 
-# A pairwise Hamming distance (out of 64 bits) above this between two
-# frames' content_hash is treated as "probably a different scene", not
-# just a different exposure -- used by group_into_sets'
-# split_on_content_hash option and scan_folder's flag_content_hash_mismatch
-# option. Picked as a reasonable starting point, NOT yet verified against
-# real-world shoots -- tune this once you've tried it on your own folders;
-# see content_hash_of's docstring for the hashing scheme itself.
-CONTENT_HASH_SPLIT_THRESHOLD = 20
-
-# Same idea, used by classify_close_exposure_group to tell a panorama
-# sweep from a same-framing safety burst within a close-exposure
-# (excluded) group -- see that function's docstring. Kept as a separate
-# constant from CONTENT_HASH_SPLIT_THRESHOLD, even though it starts at
-# the same value, because the two are tuned for different jobs (mid-run
-# splitting vs. whole-group classification) and may need to diverge.
-# NOT YET VERIFIED against real panorama/burst examples -- this starts
-# as informational only (see ExcludedBurst.classification), surfaced in
-# the report for Neil to check against folders with a known answer
-# (e.g. the Adirondacks/Elk Lake panorama that exposed the original
-# close-exposure bug) before it's trusted to drive any automatic move.
+# A pairwise Hamming distance (out of 64 bits) above this between frames'
+# content_hash suggests the camera panned: classify_close_exposure_group uses
+# it to label a group as panorama or burst. Informational only (see
+# ExcludedBurst.classification).
 PANORAMA_CONTENT_HASH_THRESHOLD = 20
 
 ProgressCB = Optional[Callable[[str], None]]
@@ -249,6 +232,7 @@ class BracketSet:
     index: int
     frames: list = field(default_factory=list)
     merged_file: Optional[Path] = None
+    merged_views: list = field(default_factory=list)  # (name, thumb_rel, large_rel)
     needs_merge: bool = False
     # True when this set's brightness spread fell under
     # MIN_BRACKET_SPREAD_RATIO and a keeper was still picked only because
@@ -257,11 +241,6 @@ class BracketSet:
     # report rather than looking like an ordinary confident pick.
     close_exposure: bool = False
     spread_ratio: float = 1.0
-    # True when flag_content_hash_mismatch found two frames in this set
-    # whose content looks too different to be the same scene -- the set
-    # is left intact (nothing is excluded or re-grouped), just flagged
-    # for you to double-check in the report.
-    content_hash_flag: bool = False
     # Set by a Scan and Apply scan on a doubtful set (see hold_reason):
     # every frame is "keep" until Neil checks some himself. suggested is
     # the filename the picker would have kept.
@@ -303,8 +282,6 @@ def hold_reason(bset: BracketSet) -> str:
         return "High dynamic range: you may want the other exposures for a merge."
     if bset.close_exposure:
         return "Did not pass the bracket test: it may be a panorama or burst."
-    if bset.content_hash_flag:
-        return "The frames may show different scenes."
     if bset.sharper_darker:
         return "A darker frame is much sharper, so the pick may be blurred."
     return ""
@@ -690,7 +667,7 @@ def content_hash_of(gray: np.ndarray) -> int:
     the 64 yes/no bits into one int. Two frames whose hashes differ in
     only a few bits are probably the same scene at a different exposure;
     a large hamming_distance says the composition changed outright (see
-    CONTENT_HASH_SPLIT_THRESHOLD)."""
+    PANORAMA_CONTENT_HASH_THRESHOLD)."""
     small = cv2.resize(gray, (8, 8), interpolation=cv2.INTER_AREA)
     avg = small.mean()
     h = 0
@@ -723,12 +700,12 @@ def classify_close_exposure_group(
     between ANY two frames in the group exceeds threshold, else
     "burst_likely". Needs at least 2 frames; returns ("unknown", 0)
     otherwise. content_hash is 0 for a frame that failed to decode (see
-    Frame's docstring) -- same as flag_content_hash_mismatch, this does
+    Frame's docstring) -- so this does
     not special-case that: a 0 is compared like any other hash value,
     since a frame that failed to read has no better signal to fall back
     on anyway.
 
-    This reuses the one signal already built for flag_content_hash_mismatch
+    This uses the scene signature from content_hash_of
     rather than inventing a second scheme -- the difference here is that a
     *whole-group* max is taken (every pair, not just neighbors), since a
     pano's first and last frame are the pair most likely to differ, and
@@ -842,26 +819,26 @@ def brightness_spread_ratio(frames) -> float:
     return brightest / darkest if darkest > 0 else float("inf")
 
 
-def count_exposures(stops) -> int:
-    """How many different exposure settings are in a list of stops."""
+def count_exposures(stops, apart: float = SAME_EXPOSURE_STOPS) -> int:
+    """How many exposures in a list of stops are each more than `apart` from
+    the one counted before."""
     count, last = 0, None
     for v in sorted(stops):
-        if last is None or v - last > SAME_EXPOSURE_STOPS:
+        if last is None or v - last > apart:
             count, last = count + 1, v
     return count
 
 
-def is_exposure_bracket(frames) -> bool:
+def is_exposure_bracket(frames, min_step: float = DEFAULT_MIN_STEP) -> bool:
     """Whether a group of frames is an exposure bracket, judged from the
-    camera settings: at least MIN_BRACKET_EXPOSURES different ones spread
-    over MIN_EXPOSURE_SPREAD_STOPS. Without settings it is not a bracket.
+    camera settings: at least MIN_BRACKET_EXPOSURES of them, each min_step
+    stops from the next. Without settings it is not a bracket.
     Preview brightness can only veto."""
     stops = exposure_stops(frames)
-    if stops is None or count_exposures(stops) < MIN_BRACKET_EXPOSURES:
+    apart = max(min_step - STEP_TOLERANCE, SAME_EXPOSURE_STOPS)
+    if stops is None or count_exposures(stops, apart) < MIN_BRACKET_EXPOSURES:
         return False
     spread = max(stops) - min(stops)
-    if spread < MIN_EXPOSURE_SPREAD_STOPS:
-        return False
     # No frame given clearly more exposure may come out darker.
     for a, ea in zip(frames, stops):
         for b, eb in zip(frames, stops):
@@ -872,14 +849,14 @@ def is_exposure_bracket(frames) -> bool:
     return most >= least * 2 ** (spread / PREVIEW_STOPS_PER_DOUBLING)
 
 
-def _new_bracket_starts(current: list, fr) -> Optional[bool]:
+def _new_bracket_starts(current: list, fr, min_step: float = DEFAULT_MIN_STEP) -> Optional[bool]:
     """Whether fr begins another bracket after the frames in current, judged
     from exposure settings. None if EXIF can't say (the caller then falls
     back to the brightness drop)."""
     stops = exposure_stops(current + [fr])
     if stops is None:
         return None
-    if len(current) < 2 or not is_exposure_bracket(current):
+    if len(current) < 2 or not is_exposure_bracket(current, min_step):
         return False
     *seen, new = stops
     # A bracket never repeats a setting.
@@ -904,7 +881,7 @@ def is_slow_series(frames, slower_than: float) -> bool:
     return bool(slower_than > 0 and times and max(times) > slower_than * 1.001)
 
 
-def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = False):
+def group_into_sets(raws, gap_seconds: float, min_step: float = DEFAULT_MIN_STEP):
     """Group raw frames into bracket sets by capture-time proximity, then
     split where the next bracket starts (see _new_bracket_starts) or, without
     EXIF exposure data, on a sudden brightness drop -- AEB brackets fired back to
@@ -916,14 +893,7 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
     -- e.g. mid-panorama -- never has a portrait frame merged into an
     otherwise-landscape set or vice versa, and on a change of focal length
     (when both frames have a readable one), since a real AEB bracket is
-    never shot mid-zoom.
-
-    split_on_content_hash: also splits whenever two adjacent frames'
-    content_hash differ by more than CONTENT_HASH_SPLIT_THRESHOLD bits --
-    i.e. they probably aren't the same scene at all, just two different
-    shots taken close together in time (see content_hash_of). Off by
-    default; experimental -- the threshold hasn't been tuned against real
-    shoots yet."""
+    never shot mid-zoom."""
     frames_sorted = sorted(raws, key=shot_time)
     time_runs, current = [], []
     for fr in frames_sorted:
@@ -942,7 +912,7 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
     for run in time_runs:
         sub, cur = [], [run[0]]
         for prev, fr in zip(run, run[1:]):
-            reset = _new_bracket_starts(cur, fr)
+            reset = _new_bracket_starts(cur, fr, min_step)
             if reset is None:
                 reset = (
                     prev.mean_brightness > 0
@@ -957,11 +927,7 @@ def group_into_sets(raws, gap_seconds: float, split_on_content_hash: bool = Fals
                 prev.focal_length_mm is not None and fr.focal_length_mm is not None
                 and round(prev.focal_length_mm, 1) != round(fr.focal_length_mm, 1)
             )
-            content_changed = (
-                split_on_content_hash
-                and hamming_distance(prev.content_hash, fr.content_hash) > CONTENT_HASH_SPLIT_THRESHOLD
-            )
-            if reset or camera_changed or orientation_changed or focal_changed or content_changed:
+            if reset or camera_changed or orientation_changed or focal_changed:
                 sub.append(cur)
                 cur = []
             cur.append(fr)
@@ -1169,6 +1135,69 @@ def discover_cleanup_folders(
     return sorted(found)
 
 
+def read_merged_preview(path: Path) -> Optional[Image.Image]:
+    """The picture to show for an existing HDR or panorama file: the file
+    itself for JPEG and TIFF, else the largest preview inside a DNG. None if
+    nothing can be read."""
+    ext = path.suffix.lower()
+    if ext not in RAW_EXTS:
+        try:
+            with Image.open(path) as im:
+                return ImageOps.exif_transpose(im).convert("RGB")
+        except Exception:
+            return None
+    try:
+        with rawpy.imread(str(path)) as raw:
+            thumb = raw.extract_thumb()
+            flip = raw.sizes.flip
+        if thumb.format.name == "JPEG":
+            img = Image.open(io.BytesIO(thumb.data)).convert("RGB")
+            rotate = ORIENTATION_ROTATE_FOR_FLIP.get(flip)
+            return img.transpose(rotate) if rotate is not None else img
+    except Exception:
+        pass
+    # A Lightroom merge can be beyond LibRaw; exiftool can still pull its preview.
+    exe = _find_exiftool()
+    if not exe:
+        return None
+
+    def _run(*args):
+        return subprocess.run([exe, *args, str(path)], capture_output=True, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+
+    best = None
+    for tag in ("-JpgFromRaw", "-PreviewImage", "-OtherImage", "-ThumbnailImage"):
+        try:
+            img = Image.open(io.BytesIO(_run("-b", tag))).convert("RGB")
+        except Exception:
+            continue
+        if best is None or img.width * img.height > best.width * best.height:
+            best = img
+    if best is not None:
+        try:
+            flip = {"3": Image.Transpose.ROTATE_180, "6": Image.Transpose.ROTATE_270,
+                    "8": Image.Transpose.ROTATE_90}.get(_run("-s3", "-n", "-Orientation").decode().strip())
+        except Exception:
+            flip = None
+        if flip is not None:
+            best = best.transpose(flip)
+    return best
+
+
+def _merged_thumbs(path: Path, thumbs_dir: Path) -> tuple:
+    """(thumb_rel, large_rel) for a merged file, or ("", "") if unreadable."""
+    names = (f"{path.stem}{THUMB_EXT}", f"{path.stem}{LARGE_SUFFIX}{THUMB_EXT}")
+    targets = [thumbs_dir / n for n in names]
+    if not all(t.exists() and t.stat().st_mtime >= path.stat().st_mtime for t in targets):
+        img = read_merged_preview(path)
+        if img is None:
+            return "", ""
+        img.save(targets[1], format="JPEG", quality=85)
+        img.thumbnail(THUMB_SIZE)
+        img.save(targets[0], format="JPEG", quality=85)
+    return tuple(f"{THUMBS_DIR_NAME}/{n}" for n in names)
+
+
 def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
     """Copy the camera settings read from a file onto its frame. A value
     that couldn't be read leaves the frame's as it was."""
@@ -1183,11 +1212,10 @@ def scan_folder(
     recoverable_clip_pct: float = DEFAULT_RECOVERABLE_CLIP_PCT,
     progress_cb: ProgressCB = None,
     tiebreak_close_groups: bool = False,
-    split_on_content_hash: bool = False,
-    flag_content_hash_mismatch: bool = False,
     hold_doubtful: bool = False,
     skip_slower_than: float = DEFAULT_SKIP_SLOWER_THAN,
     long_exposures: str = "skip",
+    min_step: float = DEFAULT_MIN_STEP,
 ) -> ScanResult:
     """Scan one folder (not its subfolders) for bracket sets, score every
     frame, pick a keeper per set, and write the report/decisions/thumbs
@@ -1211,15 +1239,6 @@ def scan_folder(
     close-exposure group is clearly the keeper, but it comes with the
     real risk of wrongly culling frames from an actual panorama, since
     this tool has no way to tell the two apart by exposure alone.
-
-    split_on_content_hash / flag_content_hash_mismatch: experimental
-    scene-similarity checks (see content_hash_of). The split option cuts
-    a group the moment two adjacent frames look too different to be the
-    same scene; the flag option leaves every group intact but marks one
-    in the report if any two of its frames look too different, so you
-    can double-check it instead of trusting the auto-pick. Both off by
-    default, and independent of each other -- turn on either, both, or
-    neither.
 
     Per-file scoring runs on a small thread pool (rawpy/cv2/numpy mostly
     release the GIL for their C-level work), and reuses a previous scan's
@@ -1328,7 +1347,7 @@ def scan_folder(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         scored = list(executor.map(_score_one, raws))
 
-    groups = group_into_sets(scored, gap_seconds, split_on_content_hash=split_on_content_hash)
+    groups = group_into_sets(scored, gap_seconds, min_step)
 
     bracket_sets, singles, excluded_bursts = [], [], []
     set_idx = 0
@@ -1351,7 +1370,7 @@ def scan_folder(
         brightest_val = max(fr.mean_brightness for fr in g)
         spread_ratio = brightness_spread_ratio(g)
 
-        is_close_exposure = not is_exposure_bracket(g)
+        is_close_exposure = not is_exposure_bracket(g, min_step)
         if is_close_exposure and not tiebreak_close_groups:
             # Time-clustered, but exposure barely varies -- not a
             # confident AEB bracket (a panorama sweep or same-exposure
@@ -1385,8 +1404,8 @@ def scan_folder(
         for m in merges:
             target_num = frame_number(m)
             if target_num and any(frame_number(fr.path) == target_num for fr in g):
-                bset.merged_file = m
-                break
+                bset.merged_file = bset.merged_file or m
+                bset.merged_views.append((m.name, *_merged_thumbs(m, thumbs_dir)))
 
         keeper = choose_keeper(g, recoverable_clip_pct)
         for fr in g:
@@ -1395,13 +1414,6 @@ def scan_folder(
 
         bset.sharper_darker = darker_frame_is_sharper(g, keeper)
         bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
-
-        if flag_content_hash_mismatch and len(g) > 1:
-            max_dist = max(
-                hamming_distance(a.content_hash, b.content_hash)
-                for i, a in enumerate(g) for b in g[i + 1:]
-            )
-            bset.content_hash_flag = max_dist > CONTENT_HASH_SPLIT_THRESHOLD
 
         bracket_sets.append(bset)
 
@@ -1842,10 +1854,17 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             'so the pick may be blurred. Click the frames to compare.</div>'
             if bset.sharper_darker else ""
         )
-        merged_note = (
-            f'<div class="merged-note">Merged output already exists: '
-            f'<b>{bset.merged_file.name}</b> (kept alongside the best individual frame)</div>'
-            if bset.merged_file else ""
+        merged_items = "".join(
+            '<div class="frame">'
+            + (f'<img src="{thumb}" data-large="{large}">' if thumb
+               else '<div class="meta">(no preview could be read)</div>')
+            + f'<div class="meta">{name}</div></div>'
+            for name, thumb, large in bset.merged_views
+        )
+        merged_panel = (
+            '<div class="merged-panel"><div class="merged-title">Already merged '
+            f'(never moved)</div>{merged_items}</div>'
+            if bset.merged_views else ""
         )
         hard_note = (
             '<div class="hard-note">High dynamic range \u2014 the kept frame sits well below this '
@@ -1866,12 +1885,6 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             f'tie-break is turned on; double-check this set before applying.</div>'
             if bset.close_exposure else ""
         )
-        content_note = (
-            '<div class="content-note">Two or more frames in this set look quite different from '
-            'each other &mdash; this may actually be more than one scene grouped together by timing '
-            'alone. Double-check before applying.</div>'
-            if bset.content_hash_flag else ""
-        )
         reason = hold_reason(bset) if bset.held else ""
         reason_note = f'<div class="excluded-note">{reason}</div>' if reason else ""
         group_toggle = """
@@ -1885,14 +1898,12 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
         <div class="bracket-set group" data-kind="set" data-index="{bset.index}" data-suggested="{bset.suggested}">
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
           {reason_note}
-          {merged_note}
           {hard_note}
           {sharp_note}
           {close_exposure_note}
-          {content_note}
           {blur_note}
           {group_toggle}
-          <div class="frames">{thumbs_html}</div>
+          <div class="set-body"><div class="frames">{thumbs_html}</div>{merged_panel}</div>
           <div class="group-status"></div>
         </div>""")
 
@@ -2046,7 +2057,10 @@ h1 {{ font-size: 1.4em; }}
 .frame img {{ max-width:210px; border-radius:4px; }}
 .label {{ font-weight:bold; margin-top:.3em; }}
 .meta {{ font-size:.8em; color:#aaa; margin-top:.2em; }}
-.merged-note {{ background:#13324a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
+.set-body {{ display:flex; gap:1em; align-items:flex-start; }}
+.set-body .frames {{ flex:1; }}
+.merged-panel {{ background:#13324a; border-radius:8px; padding:.6em; text-align:center; }}
+.merged-title {{ font-weight:bold; margin-bottom:.4em; }}
 .hard-note {{ background:#4a1313; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .blur-note {{ background:#4a3413; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}
 .excluded-note {{ background:#2a2a1a; padding:.5em 1em; border-radius:6px; margin-bottom:.8em; }}

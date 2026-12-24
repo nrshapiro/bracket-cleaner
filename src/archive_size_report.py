@@ -198,7 +198,7 @@ def tally_folder(
                 ex.map(lambda p: _score_one_no_write(p, exif_map.get(p.name)), raws)
             )
 
-        groups = core.group_into_sets(scored, gap_seconds, split_on_content_hash=False)
+        groups = core.group_into_sets(scored, gap_seconds)
         for g in groups:
             if len(g) < 2:
                 continue  # a single frame is never an archive candidate

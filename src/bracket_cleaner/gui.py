@@ -19,12 +19,12 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QTextEdit, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from . import __version__, config, core, server as review_server
+from . import __version__, config, core, history, server as review_server
 
 
 def _app_icon() -> QIcon:
@@ -45,8 +45,7 @@ class ScanWorker(QObject):
     def __init__(self, folder: Path, recurse: bool, gap: float, recoverable_clip: float,
                  holding_folder: str = core.DEFAULT_HOLDING_FOLDER,
                  tiebreak_close_groups: bool = False,
-                 split_on_content_hash: bool = False,
-                 flag_content_hash_mismatch: bool = False, archive_pairs=(),
+                 min_step: float = core.DEFAULT_MIN_STEP, archive_pairs=(),
                  apply_after: bool = False,
                  skip_slower_than: float = core.DEFAULT_SKIP_SLOWER_THAN,
                  long_exposures: str = "skip"):
@@ -63,8 +62,7 @@ class ScanWorker(QObject):
         self.recoverable_clip = recoverable_clip
         self.holding_folder = holding_folder
         self.tiebreak_close_groups = tiebreak_close_groups
-        self.split_on_content_hash = split_on_content_hash
-        self.flag_content_hash_mismatch = flag_content_hash_mismatch
+        self.min_step = min_step
 
     def run(self):
         try:
@@ -80,8 +78,7 @@ class ScanWorker(QObject):
                 r = core.scan_folder(
                     f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
                     tiebreak_close_groups=self.tiebreak_close_groups,
-                    split_on_content_hash=self.split_on_content_hash,
-                    flag_content_hash_mismatch=self.flag_content_hash_mismatch,
+                    min_step=self.min_step,
                     hold_doubtful=self.apply_after,
                     skip_slower_than=self.skip_slower_than,
                     long_exposures=self.long_exposures,
@@ -176,31 +173,18 @@ class ApplyWorker(QObject):
             self.failed.emit(traceback.format_exc())
 
 
-class ApplyDialog(QDialog):
-    """Confirms Apply Moves, with a tick box for each tab of the report."""
-    LABELS = {"brackets": "Brackets", "your_call": "Your call", "panos": "Panos and bursts"}
+PART_LABELS = {"brackets": "Brackets", "your_call": "Your call", "panos": "Panos and bursts"}
 
-    def __init__(self, counts: dict, where: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Apply Moves")
-        layout = QVBoxLayout(self)
-        text = QLabel(f"Move the files marked in these tabs into {where}.\nUnticked tabs keep their marks.")
-        text.setWordWrap(True)
-        layout.addWidget(text)
-        self.boxes = {}
-        for part in core.APPLY_PARTS:
-            box = QCheckBox(f"{self.LABELS[part]}: {counts[part]} file(s)")
-            box.setChecked(counts[part] > 0)
-            box.setEnabled(counts[part] > 0)
-            layout.addWidget(box)
-            self.boxes[part] = box
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
 
-    def parts(self) -> tuple:
-        return tuple(p for p, box in self.boxes.items() if box.isChecked())
+class HistoryDelegate(QStyledItemDelegate):
+    """Shows each folder's last scanned and applied dates in the drop-down,
+    without putting them into the folder box."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        note = index.data(Qt.ItemDataRole.UserRole)
+        if note:
+            option.text = f"{option.text}    ({note})"
 
 
 class MainWindow(QMainWindow):
@@ -231,13 +215,25 @@ class MainWindow(QMainWindow):
 
         last = config.load_config()
 
-        self.source_edit = QLineEdit(last.get("source", ""))
+        self.history = list(last.get("history", []))
+        self.source_combo = QComboBox()
+        self.source_combo.setEditable(True)
+        self.source_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.source_combo.setCompleter(None)
+        self.source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.source_combo.setItemDelegate(HistoryDelegate(self.source_combo))
+        self.source_edit = self.source_combo.lineEdit()
         self.source_edit.setPlaceholderText("Folder to scan...")
+        self._fill_history(last.get("source", ""))
         source_browse = QPushButton("Browse...")
         source_browse.clicked.connect(self.browse_source)
         source_row = QHBoxLayout()
-        source_row.addWidget(self.source_edit)
+        forget_btn = QPushButton("Remove from list")
+        forget_btn.setToolTip("Drops this folder from the drop-down. Nothing on disk is touched.")
+        forget_btn.clicked.connect(self.forget_folder)
+        source_row.addWidget(self.source_combo, 1)
         source_row.addWidget(source_browse)
+        source_row.addWidget(forget_btn)
 
         self.recurse_cb = QCheckBox("Include subfolders (each treated as its own shoot)")
         self.recurse_cb.setChecked(bool(last.get("recurse", False)))
@@ -255,25 +251,6 @@ class MainWindow(QMainWindow):
             "always check the report's flagged 'close-exposure' sets before applying."
         )
 
-        self.split_content_cb = QCheckBox(
-            "Split groups on scene-content change too (experimental)"
-        )
-        self.split_content_cb.setChecked(bool(last.get("split_on_content_hash", False)))
-        self.split_content_cb.setToolTip(
-            "When two adjacent frames in a time-clustered group look like different scenes entirely "
-            "(not just a different exposure), cut a new group there instead of merging them -- uses a "
-            "cheap scene-similarity hash. Experimental: not yet tuned against real shoots."
-        )
-
-        self.flag_content_cb = QCheckBox(
-            "Flag groups that may mix more than one scene (experimental)"
-        )
-        self.flag_content_cb.setChecked(bool(last.get("flag_content_hash_mismatch", False)))
-        self.flag_content_cb.setToolTip(
-            "Leaves every group intact, but flags one in the report if any two of its frames look like "
-            "different scenes -- a hint to double-check it by eye, nothing is changed automatically."
-        )
-
         settings_row = QHBoxLayout()
         settings_row.addWidget(QLabel("Bracket gap (sec):"))
         self.gap_spin = QDoubleSpinBox()
@@ -286,6 +263,14 @@ class MainWindow(QMainWindow):
         self.clip_spin.setRange(0.0, 100.0)
         self.clip_spin.setValue(float(last.get("recoverable_clip", core.DEFAULT_RECOVERABLE_CLIP_PCT)))
         settings_row.addWidget(self.clip_spin)
+        settings_row.addSpacing(20)
+        settings_row.addWidget(QLabel("Min. step (stops):"))
+        self.step_spin = QDoubleSpinBox()
+        self.step_spin.setRange(0.3, 3.0)
+        self.step_spin.setSingleStep(0.25)
+        self.step_spin.setValue(float(last.get("min_step", core.DEFAULT_MIN_STEP)))
+        self.step_spin.setToolTip("A bracket needs three exposures at least about this far apart.")
+        settings_row.addWidget(self.step_spin)
         settings_row.addSpacing(20)
         settings_row.addWidget(QLabel("Holding folder:"))
         self.holding_edit = QLineEdit(last.get("holding_folder", core.DEFAULT_HOLDING_FOLDER))
@@ -319,8 +304,16 @@ class MainWindow(QMainWindow):
         self.open_report_btn.setEnabled(False)
         self.open_report_btn.clicked.connect(self.open_report)
         self.apply_btn = QPushButton("Apply Moves")
-        self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self.start_apply)
+        self.part_boxes = {}
+        parts_row = QHBoxLayout()
+        parts_row.addStretch()
+        parts_row.addWidget(QLabel("Apply Moves to:"))
+        for part in core.APPLY_PARTS:
+            box = QCheckBox(PART_LABELS[part])
+            self.part_boxes[part] = box
+            parts_row.addWidget(box)
+        parts_row.addWidget(self.apply_btn)
 
         # Only shown after an apply run that moved files or hit errors --
         # lets you jump straight to the CSV log. Opened with Notepad
@@ -344,7 +337,6 @@ class MainWindow(QMainWindow):
         run_row.addWidget(self.scan_btn)
         run_row.addWidget(self.scan_apply_btn)
         run_row.addWidget(self.open_report_btn)
-        run_row.addWidget(self.apply_btn)
         run_row.addWidget(self.open_log_btn)
         run_row.addWidget(self.cleanup_btn)
 
@@ -388,13 +380,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(source_row)
         layout.addWidget(self.recurse_cb)
         layout.addWidget(self.tiebreak_cb)
-        layout.addWidget(self.split_content_cb)
-        layout.addWidget(self.flag_content_cb)
         layout.addLayout(settings_row)
         layout.addLayout(slow_row)
         layout.addLayout(archive_header)
         layout.addWidget(self.archive_edit)
         layout.addLayout(run_row)
+        layout.addLayout(parts_row)
         layout.addWidget(self.progress_bar)
         layout.addWidget(QLabel("Log:"))
         layout.addWidget(self.log)
@@ -411,6 +402,44 @@ class MainWindow(QMainWindow):
         self._server = None
         self._server_port: int | None = None
         self._server_root: Path | None = None
+        self.source_edit.textChanged.connect(self._find_report)
+        self._find_report()
+
+    def _fill_history(self, current: str):
+        self.source_combo.blockSignals(True)
+        self.source_combo.clear()
+        for i, entry in enumerate(self.history):
+            self.source_combo.addItem(entry["path"])
+            self.source_combo.setItemData(i, history.describe(entry), Qt.ItemDataRole.UserRole)
+        self.source_combo.setCurrentIndex(-1)
+        self.source_combo.blockSignals(False)
+        self.source_edit.setText(current)
+
+    def _remember(self, folder: Path, action: str):
+        self.history = history.record(self.history, str(folder), action)
+        config.save_config(history=self.history)
+        self._fill_history(self.source_edit.text())
+
+    def forget_folder(self):
+        current = self.source_edit.text().strip()
+        self.history = history.remove(self.history, current)
+        config.save_config(history=self.history)
+        self._fill_history("")
+
+    def _find_report(self):
+        """Lets Open Report work for a folder scanned in an earlier session."""
+        text = self.source_edit.text().strip()
+        folder = Path(text) if text else None
+        self._index_path = self._single_report_path = None
+        if folder and folder.is_dir():
+            root = folder.resolve()
+            self._scan_root = root
+            index, report = root / core.INDEX_HTML_NAME, root / core.REPORT_HTML_NAME
+            if index.exists() and (self.recurse_cb.isChecked() or not report.exists()):
+                self._index_path = index
+            elif report.exists():
+                self._single_report_path = report
+        self.open_report_btn.setEnabled(bool(self._index_path or self._single_report_path))
 
     def show_about(self):
         QMessageBox.information(
@@ -472,19 +501,16 @@ class MainWindow(QMainWindow):
         clip = self.clip_spin.value()
         holding = self.holding_edit.text().strip() or core.DEFAULT_HOLDING_FOLDER
         tiebreak = self.tiebreak_cb.isChecked()
-        split_content = self.split_content_cb.isChecked()
-        flag_content = self.flag_content_cb.isChecked()
-        return folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content
+        return folder, recurse, gap, clip, holding, tiebreak
 
-    def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content):
+    def _save_settings(self, folder, recurse, gap, clip, holding, tiebreak):
         config.save_config(
             source=str(folder), recurse=recurse, gap=gap,
             skip_slower_than=self.slow_spin.value(),
             long_exposures=self.long_combo.currentData(),
             recoverable_clip=clip, holding_folder=holding,
             tiebreak_close_groups=tiebreak,
-            split_on_content_hash=split_content,
-            flag_content_hash_mismatch=flag_content,
+            min_step=self.step_spin.value(),
         )
 
     def _start_busy(self):
@@ -500,17 +526,18 @@ class MainWindow(QMainWindow):
         self.scan_btn.setEnabled(True)
         self.scan_apply_btn.setEnabled(True)
         self.cleanup_btn.setEnabled(True)
+        self.apply_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
 
     def start_scan(self, apply_after: bool = False):
-        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
-        if not folder.is_dir():
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        if not self.source_edit.text().strip() or not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
         pairs = self._archive_pairs()
         if pairs is None:
             return
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
         # Resolve here the same way core.py resolves it internally (discover_shoot_folders
         # / scan_folder both call root.resolve()). If `folder` is a junction/symlink, every
         # html_path/index_path the scan produces is rooted at the resolved real target, not
@@ -518,10 +545,11 @@ class MainWindow(QMainWindow):
         # path.relative_to(self._scan_root) raise an uncaught ValueError (junction not an
         # ancestor of the resolved path), which crashed the app with no visible traceback.
         self._scan_root = folder.resolve()
+        self._scan_folder_text = str(folder)
         self._start_busy()
 
         self.thread = QThread()
-        self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content,
+        self.worker = ScanWorker(folder, recurse, gap, clip, holding, tiebreak, self.step_spin.value(),
                                  archive_pairs=pairs,
                                  apply_after=apply_after,
                                  skip_slower_than=self.slow_spin.value(),
@@ -537,10 +565,14 @@ class MainWindow(QMainWindow):
 
     def on_scan_finished(self, results: list, index_path, skipped_count: int = 0):
         self._end_busy()
+        scanned = getattr(self, "_scan_folder_text", "")
+        if results and scanned:
+            self._remember(Path(scanned), "scanned")
+            if getattr(getattr(self, "worker", None), "apply_after", False):
+                self._remember(Path(scanned), "applied")
         self._index_path = index_path
         self._single_report_path = results[0].html_path if len(results) == 1 else None
         self.open_report_btn.setEnabled(bool(results))
-        self.apply_btn.setEnabled(bool(results))
 
         if not results:
             if skipped_count:
@@ -634,8 +666,8 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def start_apply(self):
-        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
-        if not folder.is_dir():
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        if not self.source_edit.text().strip() or not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
 
@@ -647,21 +679,27 @@ class MainWindow(QMainWindow):
             listed = "\n".join(f"{p} -> {a}" for p, a in pairs)
             where = f"these archive folders:\n\n{listed}\n\n(anything not listed goes to {where})\n\n"
 
+        parts = tuple(p for p, box in self.part_boxes.items() if box.isChecked())
+        if not parts:
+            QMessageBox.information(self, "Apply Moves", "Tick which tabs to apply first.")
+            return
         counts = core.count_marked(core.discover_decision_folders(folder, recurse, holding, pairs))
-        if not any(counts.values()):
-            QMessageBox.information(self, "Apply Moves", "Nothing is marked to move. Scan first, or "
-                                    "save your picks in the report.")
+        if not any(counts[p] for p in parts):
+            QMessageBox.information(self, "Apply Moves", "Nothing is marked to move in the ticked tabs. "
+                                    "Scan first, or save your picks in the report.")
             return
-        dialog = ApplyDialog(counts, where, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.parts():
+        listed_counts = "\n".join(f"{PART_LABELS[p]}: {counts[p]} file(s)" for p in parts)
+        reply = QMessageBox.question(
+            self, "Apply Moves", f"Move these files into {where.rstrip()}?\n\n{listed_counts}")
+        if reply != QMessageBox.StandardButton.Yes:
             return
+        self._apply_folder_text = str(folder)
 
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
         self._start_busy()
-        self.apply_btn.setEnabled(False)
 
         self.thread = QThread()
-        self.worker = ApplyWorker(folder, recurse, holding, archive_pairs=pairs, parts=dialog.parts())
+        self.worker = ApplyWorker(folder, recurse, holding, archive_pairs=pairs, parts=parts)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.on_progress)
@@ -673,11 +711,14 @@ class MainWindow(QMainWindow):
 
     def on_apply_finished(self, results: list, log_path):
         self._end_busy()
-        self.apply_btn.setEnabled(True)
 
         total_moved = sum(r.moved for r in results)
         total_errors = sum(len(r.errors) for r in results)
         total_skipped = sum(1 for r in results if r.skipped)
+        for box in self.part_boxes.values():
+            box.setChecked(False)
+        if results and getattr(self, "_apply_folder_text", ""):
+            self._remember(Path(self._apply_folder_text), "applied")
 
         if log_path:
             self._last_log_path = log_path
@@ -708,8 +749,8 @@ class MainWindow(QMainWindow):
         )
 
     def start_cleanup(self):
-        folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content = self._current_settings()
-        if not folder.is_dir():
+        folder, recurse, gap, clip, holding, tiebreak = self._current_settings()
+        if not self.source_edit.text().strip() or not folder.is_dir():
             QMessageBox.warning(self, "Bracket Cleaner", "Choose a valid folder first.")
             return
 
@@ -737,7 +778,7 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._save_settings(folder, recurse, gap, clip, holding, tiebreak, split_content, flag_content)
+        self._save_settings(folder, recurse, gap, clip, holding, tiebreak)
         self._start_busy()
 
         self.thread = QThread()
@@ -780,7 +821,6 @@ class MainWindow(QMainWindow):
 
     def on_failed(self, trace: str):
         self._end_busy()
-        self.apply_btn.setEnabled(bool(self._index_path or self._single_report_path))
         self.log.append("\nSomething went wrong:\n" + trace)
         QMessageBox.critical(self, "Bracket Cleaner", "Something went wrong -- see the log for details.")
 

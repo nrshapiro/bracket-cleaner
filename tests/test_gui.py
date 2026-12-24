@@ -158,3 +158,35 @@ def test_scan_worker_applies_after_scanning_when_asked(qapp, tmp_path, monkeypat
     monkeypatch.setattr(gui.core, "write_apply_log_csv", lambda *a: None)
     gui.ScanWorker(tmp_path, False, 6.0, 5.0, apply_after=True).run()
     assert calls == [("scan", True), ("apply",)]
+
+
+def test_apply_boxes_start_unticked_and_nothing_applies(window, tmp_path, monkeypatch):
+    assert [b.isChecked() for b in window.part_boxes.values()] == [False, False, False]
+    told = []
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a: told.append(a[2]))
+    window.source_edit.setText(str(tmp_path))
+    window.start_apply()
+    assert told and "Tick which tabs" in told[0]
+
+
+def test_history_dropdown_remembers_and_forgets(window, tmp_path):
+    window.source_edit.setText(str(tmp_path))
+    window._remember(tmp_path, "scanned")
+    assert window.source_combo.itemText(0) == str(tmp_path)
+    assert window.source_edit.text() == str(tmp_path)
+    window.forget_folder()
+    assert window.source_combo.count() == 0 and window.source_edit.text() == ""
+
+
+def test_open_report_enabled_for_an_earlier_scan(window, tmp_path):
+    (tmp_path / gui.core.REPORT_HTML_NAME).write_text("x")
+    window.source_edit.setText(str(tmp_path))
+    assert window.open_report_btn.isEnabled()
+
+
+def test_empty_folder_box_does_not_apply_to_the_current_directory(window, monkeypatch):
+    warned = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: warned.append(a[2]))
+    window.part_boxes["brackets"].setChecked(True)
+    window.start_apply()
+    assert warned

@@ -1026,46 +1026,6 @@ def test_content_hash_of_differs_for_very_different_images():
     assert core.hamming_distance(h1, h2) == 64  # every bit flips
 
 
-def test_group_into_sets_splits_on_content_hash_when_enabled():
-    frames = [
-        make_frame(Path("f0.raf"), 0, brightness=20, content_hash=0x0),
-        make_frame(Path("f1.raf"), 1, brightness=22, content_hash=0x0),
-        make_frame(Path("f2.raf"), 2, brightness=24, content_hash=0xFFFFFFFFFFFFFFFF),
-        make_frame(Path("f3.raf"), 3, brightness=26, content_hash=0xFFFFFFFFFFFFFFFF),
-    ]
-    groups = core.group_into_sets(frames, gap_seconds=6.0, split_on_content_hash=True)
-    assert [len(g) for g in groups] == [2, 2]
-
-    # Off by default -- same frames don't split without the flag.
-    groups_off = core.group_into_sets(frames, gap_seconds=6.0)
-    assert [len(g) for g in groups_off] == [4]
-
-
-def test_scan_folder_flags_group_with_mixed_content_when_enabled(tmp_path, monkeypatch):
-    folder = tmp_path / "shoot"
-    folder.mkdir()
-    names = ["a.raf", "b.raf", "c.raf"]
-    for n in names:
-        touch(folder / n)
-    frames_by_name = {
-        "a.raf": make_frame(folder / "a.raf", mtime=0, brightness=10, content_hash=0x0),
-        "b.raf": make_frame(folder / "b.raf", mtime=1, brightness=30, content_hash=0xFFFFFFFFFFFFFFFF),
-        "c.raf": make_frame(folder / "c.raf", mtime=2, brightness=60, content_hash=0x0),
-    }
-
-    def fake_score_frame(path, focal_length_mm=None):
-        return frames_by_name[path.name]
-
-    monkeypatch.setattr(core, "score_frame", fake_score_frame)
-    result = core.scan_folder(folder, gap_seconds=6.0, flag_content_hash_mismatch=True)
-
-    assert len(result.bracket_sets) == 1
-    assert result.bracket_sets[0].content_hash_flag is True
-
-    # Nothing was excluded or re-grouped -- just flagged.
-    assert len(result.bracket_sets[0].frames) == 3
-
-
 def test_scan_folder_reuses_cached_scores_for_unchanged_files_on_rescan(tmp_path, monkeypatch):
     from PIL import Image
 
@@ -1803,7 +1763,7 @@ def test_parse_capture_time():
 def test_a_bracket_needs_three_different_settings():
     assert not core.is_exposure_bracket(shots([(60, -1), (140, 1)]))
     assert not core.is_exposure_bracket(shots([(60, -1), (60, -1), (140, 1)]))
-    assert core.is_exposure_bracket(shots([(80, -0.33), (100, 0), (125, 0.33)]))
+    assert not core.is_exposure_bracket(shots([(80, -0.33), (100, 0), (125, 0.33)]))
 
 
 def test_dng_is_not_scanned_but_merged_dng_is_noted(tmp_path):
@@ -1952,3 +1912,53 @@ def test_apply_and_count_by_tab(tmp_path):
     assert core.count_marked([tmp_path]) == {"brackets": 1, "your_call": 0, "panos": 1}
     assert core.apply_folder(tmp_path).moved == 2
     assert (tmp_path / "e.raf").exists()
+
+
+@pytest.mark.parametrize("evs", [(0, 0.26, 0.74), (0, 0.6, 0.92)])
+def test_pano_exposure_drift_is_not_a_bracket(evs):
+    # Neil's London panos: three settings, but not three half-stop steps.
+    assert not core.is_exposure_bracket(shots([(100 * 2 ** (e / 3), e) for e in evs]))
+
+
+def test_half_stop_steps_count_despite_shutter_rounding():
+    frames = shots([(80, -0.47), (100, 0), (125, 0.47)])
+    assert core.is_exposure_bracket(frames)
+    assert not core.is_exposure_bracket(frames, min_step=1.0)
+    assert core.is_exposure_bracket(shots([(60, -1), (100, 0), (150, 1)]), min_step=1.0)
+
+
+def test_existing_merged_file_gets_its_own_panel(tmp_path, monkeypatch):
+    from PIL import Image
+    names = ["a_XT1A0001.raf", "a_XT1A0002.raf", "a_XT1A0003.raf"]
+    for name in names:
+        touch(tmp_path / name)
+    Image.new("RGB", (900, 600), "gray").save(tmp_path / "a_XT1A0001-HDR.tif")
+    frames = {n: f for n, f in zip(names, shots([(60, -1), (100, 0), (150, 1)]))}
+    for i, (n, f) in enumerate(frames.items()):
+        f.path, f.mtime = tmp_path / n, float(i)
+    monkeypatch.setattr(core, "score_frame", lambda p, **kw: frames[p.name])
+
+    result = core.scan_folder(tmp_path, gap_seconds=6.0)
+
+    bset = result.bracket_sets[0]
+    assert [v[0] for v in bset.merged_views] == ["a_XT1A0001-HDR.tif"]
+    assert (tmp_path / bset.merged_views[0][1]).exists()
+    assert (tmp_path / bset.merged_views[0][2]).exists()
+    html = result.html_path.read_text(encoding="utf-8")
+    assert 'class="merged-panel"' in html and "Already merged" in html
+    assert 'data-path="a_XT1A0001-HDR.tif"' not in html    # no keep box
+
+
+def test_unreadable_merged_dng_still_listed(tmp_path):
+    (tmp_path / "x-HDR.dng").write_bytes(b"not a dng")
+    assert core._merged_thumbs(tmp_path / "x-HDR.dng", tmp_path) == ("", "")
+
+
+def test_history_keeps_newest_first_and_both_dates():
+    from bracket_cleaner import history
+    h = history.record([], "A", "scanned", "2026-12-20")
+    h = history.record(h, "B", "scanned", "2026-12-21")
+    h = history.record(h, "A", "applied", "2026-12-22")
+    assert [e["path"] for e in h] == ["A", "B"]
+    assert history.describe(h[0]) == "scanned 2026-12-20, applied 2026-12-22"
+    assert [e["path"] for e in history.remove(h, "A")] == ["B"]
