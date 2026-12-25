@@ -409,7 +409,7 @@ def test_scan_folder_still_treats_real_bracket_as_a_set(tmp_path, monkeypatch):
         return frames_by_name[path.name]
 
     monkeypatch.setattr(core, "score_frame", fake_score_frame)
-    result = core.scan_folder(folder, gap_seconds=6.0)
+    result = core.scan_folder(folder, gap_seconds=6.0, recoverable_clip_pct=5.0)
 
     assert result.excluded_bursts == []
     assert len(result.bracket_sets) == 1
@@ -2038,3 +2038,79 @@ def test_one_bad_folder_does_not_stop_the_run(tmp_path, monkeypatch, capsys):
     cli.main([str(tmp_path), "--recurse"])
     out = capsys.readouterr()
     assert seen == ["a", "b"] and "1 folder(s) FAILED" in out.out
+
+
+def _sweeps(folder, monkeypatch, clips, start=(0, 10, 20)):
+    """Bracketed sweeps of three frames each; clips gives each frame's clip %."""
+    frames, settings = {}, {}
+    for i, sweep in enumerate(clips):
+        for j, (t, bright) in enumerate(zip((1 / 500, 1 / 160, 1 / 50), (40, 80, 130))):
+            name = f"s{i}_{j}.raf"
+            touch(folder / name)
+            frames[name] = make_frame(folder / name, mtime=start[i] + j, brightness=bright, clip_hi=sweep[j])
+            settings[name] = {"exposure_time": t, "f_number": 11.0, "iso": 160.0,
+                              "capture_time": float(start[i] + j), "focal_length_mm": 23.0}
+
+    def fake(p, focal_length_mm=None):
+        fr = make_frame(p, mtime=frames[p.name].mtime, brightness=frames[p.name].mean_brightness,
+                        clip_hi=frames[p.name].clip_hi_pct)
+        return fr
+
+    monkeypatch.setattr(core, "score_frame", fake)
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: settings)
+
+
+def _picks(result):
+    return [s.suggested[-5] for s in result.bracket_sets]
+
+
+def test_panorama_run_keeps_one_exposure(tmp_path, monkeypatch):
+    # The first sweep alone would keep the bright frame; the others can't.
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 0.5), (0, 0, 11), (0, 0, 19)])
+    result = core.scan_folder(tmp_path)
+    assert _picks(result) == ["1", "1", "1"]
+    assert all("EV 0" in s.run_note for s in result.bracket_sets)
+    assert "look like one panorama run" in result.html_path.read_text(encoding="utf-8")
+
+
+def test_sets_far_apart_are_picked_separately(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 0.5), (0, 0, 11)], start=(0, 300))
+    result = core.scan_folder(tmp_path)
+    assert _picks(result) == ["2", "1"]
+    assert not any(s.run_note for s in result.bracket_sets)
+
+
+def test_pick_over_the_clip_limit_is_held(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(3, 8, 20)], start=(0,))
+    bset = core.scan_folder(tmp_path).bracket_sets[0]
+    assert bset.over_limit and bset.held and all(f.action == "keep" for f in bset.frames)
+
+
+def test_rescan_repicks_untouched_sets_but_keeps_changes(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 3), (0, 0, 3)], start=(0, 300))
+    first = core.scan_folder(tmp_path, recoverable_clip_pct=5.0)
+    assert _picks(first) == ["2", "2"]
+    data = json.loads(first.json_path.read_text(encoding="utf-8"))
+    for f in data["sets"][1]["frames"]:    # a hand-made choice in set 2
+        f["action"] = "keep" if f["path"] == "s1_0.raf" else "move"
+    first.json_path.write_text(json.dumps(data), encoding="utf-8")
+
+    second = core.scan_folder(tmp_path, recoverable_clip_pct=1.0)
+    kept = [[f.path.name for f in s.frames if f.action == "keep"] for s in second.bracket_sets]
+    assert kept == [["s0_1.raf"], ["s1_0.raf"]]
+
+
+def test_one_clipped_channel_counts():
+    rgb = np.zeros((10, 10, 3), dtype=np.uint8)
+    rgb[:5, :, 2] = 255    # blue only: overall brightness stays low
+    gray = np.full((10, 10), 30, dtype=np.uint8)
+    assert core.clipped_highlights_pct(rgb, gray) == 50.0
+
+
+def test_report_links_each_group_to_lightroom(tmp_path, monkeypatch):
+    folder = tmp_path / "Point Reyes & more"
+    folder.mkdir()
+    _sweeps(folder, monkeypatch, [(0, 0, 0)], start=(0,))
+    html = core.scan_folder(folder).html_path.read_text(encoding="utf-8")
+    assert "lightroom://com.nrs.showinlrc/show?d=" in html
+    assert "Point%20Reyes%20%26%20more&amp;n=s0_0.raf&amp;n=s0_1.raf&amp;n=s0_2.raf" in html

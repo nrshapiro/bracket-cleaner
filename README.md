@@ -136,7 +136,7 @@ listed under "Your call" at the top of the report.
 
 The picker optimizes for fewest blown highlights: it chooses the
 **brightest** frame in the set whose clipped-highlight area stays within
-a budget (default 5%, adjustable in the GUI or via `--recoverable-clip`)
+the clip limit (default 1%, "Clip limit" in the GUI, `--recoverable-clip`)
 — an ETTR-style pick that keeps more usable shadow/midtone detail than
 simply avoiding all clipping. If every frame in a set exceeds the
 budget, it falls back to whichever frame clips least.
@@ -329,6 +329,15 @@ and clear again afterward). Scan and Apply applies only Brackets.
 Click a frame to enlarge it, and again for full size. Arrow keys or buttons step
 through its group, K ticks "keep", Esc closes. Each frame also shows its
 exposure in stops from the group's middle frame.
+
+Back-to-back matching brackets are treated as one panorama run and all keep the
+same exposure. A set whose pick still clips more than the limit (default 1% of
+the picture) is held under "Your call". A rescan keeps only the choices you
+changed.
+
+Each group has a "Show in Lightroom" link. To use it, add
+`lightroom/ShowInLightroom.lrplugin` in Lightroom Classic's Plug-in Manager and
+keep Lightroom Classic open.
 
 A scan of many folders carries on past a folder that fails, and lists the
 failures at the end. The summary page leaves out folders with nothing to review.

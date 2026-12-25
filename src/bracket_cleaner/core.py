@@ -168,7 +168,10 @@ DEFAULT_SKIP_SLOWER_THAN = 0.25
 # with the rest, or look at them "only".
 LONG_EXPOSURE_MODES = ("skip", "include", "only")
 LARGE_SUFFIX = ".large"
-DEFAULT_RECOVERABLE_CLIP_PCT = 5.0
+DEFAULT_RECOVERABLE_CLIP_PCT = 1.0
+CHANNEL_CLIP_THRESH = 254   # any one colour channel this high counts too
+CLIP_VERSION = 2            # how clip_hi_pct is measured, for cached scores
+PANO_RUN_GAP_SECONDS = 30.0  # longest pause between the sweeps of a bracketed panorama
 DEFAULT_HOLDING_FOLDER = "_BracketCulls"
 
 REPORT_HTML_NAME = "_bracket_report.html"
@@ -215,6 +218,7 @@ class Frame:
     clip_lo_pct: float = 0.0
     thumb_rel: str = ""
     large_rel: str = ""     # full-size copy of the preview, for click-to-enlarge
+    clip_v: int = CLIP_VERSION
     large_dropped: bool = False   # that copy was removed: the frame was a single
     preview: object = field(default=None, repr=False, compare=False)    # held only until saved
     action: str = "move"          # "keep" or "move" -- default until scored
@@ -235,6 +239,8 @@ class BracketSet:
     index: int
     frames: list = field(default_factory=list)
     merged_file: Optional[Path] = None
+    over_limit: bool = False    # even the pick clips more than the limit
+    run_note: str = ""          # set when part of a bracketed panorama run
     merged_views: list = field(default_factory=list)  # (name, thumb_rel, large_rel)
     needs_merge: bool = False
     # True when this set's brightness spread fell under
@@ -302,10 +308,74 @@ def _settings_line(fr, ev: str) -> str:
     return " &middot; ".join(t for t in (settings_text(fr), ev) if t)
 
 
+def _set_pick(bset: BracketSet, keeper: Frame, clip_limit: float) -> None:
+    """Make keeper the set's pick and work out what that means for review."""
+    for fr in bset.frames:
+        fr.action = "keep" if fr is keeper else "move"
+    bset.suggested = keeper.path.name
+    bset.over_limit = keeper.clip_hi_pct > clip_limit
+    bset.sharper_darker = darker_frame_is_sharper(bset.frames, keeper)
+    brightest = max(fr.mean_brightness for fr in bset.frames)
+    bset.needs_merge = brightest > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest
+
+
+def _same_run(a: BracketSet, b: BracketSet) -> bool:
+    """Whether set b continues a's panorama: the same camera, lens setting,
+    shape and bracket pattern, started soon after."""
+    x, y = a.frames[0], b.frames[0]
+    evs = sorted(ev_texts(a.frames))
+    if a.close_exposure or b.close_exposure or "" in evs or evs != sorted(ev_texts(b.frames)):
+        return False
+    if (camera_tag(x.path) != camera_tag(y.path) or x.orientation != y.orientation
+            or (x.width, x.height) != (y.width, y.height)
+            or round(x.focal_length_mm or 0, 1) != round(y.focal_length_mm or 0, 1)):
+        return False
+    last = max(a.frames, key=shot_time)
+    pause = min(map(shot_time, b.frames)) - shot_time(last) - 2 * (last.exposure_time or 0)
+    return pause <= PANO_RUN_GAP_SECONDS
+
+
+def match_panorama_runs(bracket_sets, clip_limit: float) -> None:
+    """Back-to-back matching brackets are probably sweeps of one panorama, so
+    all of them keep the same exposure: the brightest that stays within the
+    clipping limit in every set, else the one that clips least."""
+    runs = []
+    for bset in bracket_sets:
+        if runs and _same_run(runs[-1][-1], bset):
+            runs[-1].append(bset)
+        else:
+            runs.append([bset])
+    for run in runs:
+        if len(run) < 2:
+            continue
+        by_ev = [dict(zip(ev_texts(s.frames), s.frames)) for s in run]
+
+        def column(ev):
+            return [d[ev] for d in by_ev]
+
+        def brightness(ev):
+            stops = [exposure_stops(s.frames) for s in run]
+            return sum(v[s.frames.index(d[ev])] - sorted(v)[(len(v) - 1) // 2]
+                       for s, d, v in zip(run, by_ev, stops)) / len(run)
+
+        within = [ev for ev in by_ev[0] if all(f.clip_hi_pct <= clip_limit for f in column(ev))]
+        if within:
+            chosen = max(within, key=brightness)
+        else:
+            chosen = min(by_ev[0], key=lambda ev: max(f.clip_hi_pct for f in column(ev)))
+        note = (f"Sets {run[0].index}\u2013{run[-1].index} look like one panorama run, "
+                f"so they all keep {chosen}.")
+        for bset, d in zip(run, by_ev):
+            _set_pick(bset, d[chosen], clip_limit)
+            bset.run_note = note
+
+
 def hold_reason(bset: BracketSet) -> str:
     """Why a set should not be moved without review, or "" if it can be."""
     if bset.needs_merge and not bset.merged_file:
         return "High dynamic range: you may want the other exposures for a merge."
+    if bset.over_limit:
+        return "Even the suggested pick has more blown highlights than the clip limit."
     if bset.close_exposure:
         return "Did not pass the bracket test: it may be a panorama or burst."
     if bset.sharper_darker:
@@ -760,6 +830,13 @@ def classify_close_exposure_group(
     return classification, max_dist
 
 
+def clipped_highlights_pct(rgb, gray) -> float:
+    """Share of the picture that is blown, in overall brightness or in any one
+    colour channel (a blue sky can clip while its brightness looks safe)."""
+    blown = (gray >= HIGHLIGHT_THRESH) | (rgb.max(axis=2) >= CHANNEL_CLIP_THRESH)
+    return float(blown.mean() * 100)
+
+
 def score_frame(path: Path, focal_length_mm: Optional[float] = None):
     """Read a RAW file's embedded preview and score it. Returns a bare
     Frame on read failure (with .reason set), or (Frame, small_PIL_image)
@@ -801,7 +878,7 @@ def score_frame(path: Path, focal_length_mm: Optional[float] = None):
 
     f.sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     f.mean_brightness = float(gray.mean())
-    f.clip_hi_pct = float((gray >= HIGHLIGHT_THRESH).mean() * 100)
+    f.clip_hi_pct = clipped_highlights_pct(arr, gray)
     f.clip_lo_pct = float((gray <= SHADOW_THRESH).mean() * 100)
     f.content_hash = content_hash_of(gray)
 
@@ -1038,6 +1115,16 @@ def load_existing_decisions(folder: Path, progress_cb: ProgressCB = None) -> Opt
         return None
 
 
+def _untouched(record: dict) -> bool:
+    """Whether a saved set still shows just what the tool itself proposed."""
+    actions = {f.get("path"): f.get("action") for f in record.get("frames", [])}
+    if record.get("held"):
+        return all(a == "keep" for a in actions.values())
+    suggested = record.get("suggested")
+    return suggested in actions and all(
+        a == ("keep" if name == suggested else "move") for name, a in actions.items())
+
+
 def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
     """Re-apply any hand-picked per-frame "action" from a previous
     _bracket_decisions.json onto this fresh scan result, matched by
@@ -1054,8 +1141,8 @@ def carry_forward_overrides(result: ScanResult, previous: dict) -> int:
     that one."""
     prev_actions = {}
     for s in previous.get("sets", []):
-        # A held set nobody touched is not a decision -- don't carry it.
-        if s.get("held") and all(f.get("action") == "keep" for f in s.get("frames", [])):
+        # A set nobody touched is not a decision -- pick it afresh.
+        if _untouched(s):
             continue
         for fr in s.get("frames", []):
             prev_actions[fr["path"]] = fr.get("action")
@@ -1233,6 +1320,16 @@ def _merged_thumbs(path: Path, thumbs_dir: Path) -> tuple:
     return tuple(f"{THUMBS_DIR_NAME}/{n}" for n in names)
 
 
+def _reclip(fr: Frame, preview_path: Path) -> None:
+    try:
+        with Image.open(preview_path) as im:
+            rgb = np.array(im.convert("RGB"))
+    except Exception:
+        return    # keeps the old figure, and tries again next scan
+    fr.clip_hi_pct = clipped_highlights_pct(rgb, cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    fr.clip_v = CLIP_VERSION
+
+
 def _keep_large_previews_for(shown, singles, thumbs_dir: Path) -> None:
     """Full-size previews are megabytes each, so keep them only for frames that
     can be enlarged in the report."""
@@ -1248,6 +1345,7 @@ def _keep_large_previews_for(shown, singles, thumbs_dir: Path) -> None:
                 scored[0].preview.save(thumbs_dir / name, format="JPEG", quality=85)
                 fr.large_rel = f"{THUMBS_DIR_NAME}/{name}"
                 fr.large_dropped = False
+                fr.clip_hi_pct, fr.clip_v = scored[0].clip_hi_pct, CLIP_VERSION
 
 
 def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
@@ -1374,11 +1472,14 @@ def scan_folder(
                 width=cached.get("width"),
                 height=cached.get("height"),
                 large_dropped=cached.get("large_dropped", False),
+                clip_v=cached.get("clip_v", 1),
             )
             _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
             if cached.get("has_large"):
                 fr.large_rel = f"{THUMBS_DIR_NAME}/{p.stem}{LARGE_SUFFIX}{THUMB_EXT}"
+                if fr.clip_v < CLIP_VERSION:    # measure again from the saved preview
+                    _reclip(fr, thumbs_dir / f"{p.stem}{LARGE_SUFFIX}{THUMB_EXT}")
             return fr
         exif = exif_map.get(p.name)
         scored_result = score_frame(p, focal_length_mm=(exif or {}).get("focal_length_mm"))
@@ -1460,18 +1561,13 @@ def scan_folder(
                 bset.merged_file = bset.merged_file or m
                 bset.merged_views.append((m.name, *_merged_thumbs(m, thumbs_dir)))
 
-        keeper = choose_keeper(g, recoverable_clip_pct)
-        for fr in g:
-            fr.action = "keep" if fr is keeper else "move"
-        bset.suggested = keeper.path.name
-
-        bset.sharper_darker = darker_frame_is_sharper(g, keeper)
-        bset.needs_merge = brightest_val > 0 and keeper.mean_brightness < HDR_RATIO_THRESH * brightest_val
-
+        _set_pick(bset, choose_keeper(g, recoverable_clip_pct), recoverable_clip_pct)
         bracket_sets.append(bset)
 
     for fr in singles:
         fr.action = "keep"
+
+    match_panorama_runs(bracket_sets, recoverable_clip_pct)
 
     _keep_large_previews_for(
         [fr for s in bracket_sets for fr in s.frames] + [fr for b in excluded_bursts for fr in b.frames],
@@ -1493,7 +1589,7 @@ def scan_folder(
         reviewed = {
             fr["path"]
             for s in (existing or {}).get("sets", [])
-            if not (s.get("held") and all(f.get("action") == "keep" for f in s.get("frames", [])))
+            if not _untouched(s)
             for fr in s.get("frames", [])
         }
         for bset in bracket_sets:
@@ -1900,6 +1996,14 @@ REPORT_SCRIPT = """
 """
 
 
+def lightroom_link(folder: Path, frames) -> str:
+    """A link the Show in Lightroom plugin answers by selecting these photos."""
+    names = "".join(f"&amp;n={quote(fr.path.name, safe='')}" for fr in frames)
+    return (f'<a class="lr-link" style="color:#64b5f6" '
+            f'href="lightroom://com.nrs.showinlrc/show?d={quote(str(folder), safe="")}{names}">'
+            f'Show in Lightroom</a>')
+
+
 def build_report(result: ScanResult, applying_now: bool = False) -> None:
     """Write _bracket_report.html and _bracket_decisions.json for one
     already-scanned ScanResult."""
@@ -2016,6 +2120,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             f'tie-break is turned on; double-check this set before applying.</div>'
             if bset.close_exposure else ""
         )
+        run_note = f'<div class="close-note">{bset.run_note}</div>' if bset.run_note else ""
         reason = hold_reason(bset) if bset.held else ""
         reason_note = f'<div class="excluded-note">{reason}</div>' if reason else ""
         group_toggle = """
@@ -2028,6 +2133,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
         (held_html if bset.held else rows_html).append(f"""
         <div class="bracket-set group" data-kind="set" data-index="{bset.index}" data-suggested="{bset.suggested}">
           <h3>Set {bset.index} &mdash; {len(bset.frames)} frames</h3>
+          {lightroom_link(folder, bset.frames)}
+          {run_note}
           {reason_note}
           {hard_note}
           {sharp_note}
@@ -2099,6 +2206,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             <div class="bracket-set group" data-kind="burst" data-index="{burst.index}" data-suggested="{burst.suggested}">
               <h3>{len(burst.frames)} frames shot close together, not a bracket
                 ({burst.spread_ratio:.2f}&times; spread)</h3>
+              {lightroom_link(folder, burst.frames)}
               <div class="excluded-note">Grouped by timing, but this isn\u2019t a confident exposure bracket \u2014
                 probably a panorama sweep or a same-framing safety burst. A keeper is suggested
                 (green border), but <b>nothing moves unless you say so</b>.<br>
@@ -2140,6 +2248,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "content_hash": fr.content_hash,
             "has_large": bool(fr.large_rel),
             "large_dropped": fr.large_dropped,
+            "clip_v": fr.clip_v,
         }
         for fr in all_scored_frames
     }

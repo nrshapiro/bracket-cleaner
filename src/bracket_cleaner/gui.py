@@ -274,10 +274,10 @@ class MainWindow(QMainWindow):
         self.gap_spin.setValue(float(last.get("gap", core.DEFAULT_GAP_SECONDS)))
         settings_row.addWidget(self.gap_spin)
         settings_row.addSpacing(20)
-        settings_row.addWidget(QLabel("Recoverable clip (%):"))
+        settings_row.addWidget(QLabel("Clip limit (%):"))
         self.clip_spin = QDoubleSpinBox()
         self.clip_spin.setRange(0.0, 100.0)
-        self.clip_spin.setValue(float(last.get("recoverable_clip", core.DEFAULT_RECOVERABLE_CLIP_PCT)))
+        self.clip_spin.setValue(float(last.get("clip_limit", core.DEFAULT_RECOVERABLE_CLIP_PCT)))
         settings_row.addWidget(self.clip_spin)
         settings_row.addSpacing(20)
         settings_row.addWidget(QLabel("Min. step (stops):"))
@@ -524,7 +524,7 @@ class MainWindow(QMainWindow):
             source=str(folder), recurse=recurse, gap=gap,
             skip_slower_than=self.slow_spin.value(),
             long_exposures=self.long_combo.currentData(),
-            recoverable_clip=clip, holding_folder=holding,
+            clip_limit=clip, holding_folder=holding,
             tiebreak_close_groups=tiebreak,
             min_step=self.step_spin.value(),
         )
