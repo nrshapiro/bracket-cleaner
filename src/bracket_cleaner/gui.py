@@ -54,6 +54,7 @@ class ScanWorker(QObject):
         self.long_exposures = long_exposures
         self.apply_after = apply_after
         self.apply_results = []
+        self.failures = []    # (folder, message)
         self.log_path = None
         self.archive_pairs = archive_pairs
         self.folder = folder
@@ -74,15 +75,22 @@ class ScanWorker(QObject):
                 return
             results = []
             skipped_count = 0
-            for f in shoot_folders:
-                r = core.scan_folder(
-                    f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
-                    tiebreak_close_groups=self.tiebreak_close_groups,
-                    min_step=self.min_step,
-                    hold_doubtful=self.apply_after,
-                    skip_slower_than=self.skip_slower_than,
-                    long_exposures=self.long_exposures,
-                )
+            for number, f in enumerate(shoot_folders, 1):
+                if len(shoot_folders) > 1:
+                    self.progress.emit(f"Folder {number} of {len(shoot_folders)}")
+                try:
+                    r = core.scan_folder(
+                        f, self.gap, self.recoverable_clip, progress_cb=self.progress.emit,
+                        tiebreak_close_groups=self.tiebreak_close_groups,
+                        min_step=self.min_step,
+                        hold_doubtful=self.apply_after,
+                        skip_slower_than=self.skip_slower_than,
+                        long_exposures=self.long_exposures,
+                    )
+                except Exception as e:
+                    self.failures.append((f, f"{type(e).__name__}: {e}"))
+                    self.progress.emit(f"FAILED, continuing: {f}: {type(e).__name__}: {e}")
+                    continue
                 if r.skipped:
                     skipped_count += 1
                 elif r.n_raw:
@@ -91,9 +99,13 @@ class ScanWorker(QObject):
             # Move only after every folder has scanned cleanly.
             if self.apply_after and results:
                 for r in results:
-                    applied = core.apply_folder(
-                        r.folder, self.holding_folder, progress_cb=self.progress.emit,
-                        archive_pairs=self.archive_pairs, parts=("brackets",))
+                    try:
+                        applied = core.apply_folder(
+                            r.folder, self.holding_folder, progress_cb=self.progress.emit,
+                            archive_pairs=self.archive_pairs, parts=("brackets",))
+                    except Exception as e:
+                        self.failures.append((r.folder, f"{type(e).__name__}: {e}"))
+                        continue
                     if applied is not None:
                         self.apply_results.append(applied)
                 self.log_path = core.write_apply_log_csv(self.folder, self.apply_results)
@@ -163,8 +175,12 @@ class ApplyWorker(QObject):
                 return
             results = []
             for f in decision_folders:
-                r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit,
-                                      archive_pairs=self.archive_pairs, parts=self.parts)
+                try:
+                    r = core.apply_folder(f, self.holding_folder, progress_cb=self.progress.emit,
+                                          archive_pairs=self.archive_pairs, parts=self.parts)
+                except Exception as e:
+                    self.progress.emit(f"FAILED, continuing: {f}: {type(e).__name__}: {e}")
+                    continue
                 if r is not None:
                     results.append(r)
             log_path = core.write_apply_log_csv(self.folder, results)
@@ -574,7 +590,14 @@ class MainWindow(QMainWindow):
         self._single_report_path = results[0].html_path if len(results) == 1 else None
         self.open_report_btn.setEnabled(bool(results))
 
+        failures = getattr(getattr(self, "worker", None), "failures", [])
+        if failures:
+            self.log.append(f"\n{len(failures)} folder(s) FAILED:")
+            for f, msg in failures:
+                self.log.append(f"  {f}: {msg}")
         if not results:
+            if failures:
+                return
             if skipped_count:
                 self.log.append(f"{skipped_count} folder(s) skipped (marked \"don't process this folder\").")
             else:

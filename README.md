@@ -326,6 +326,13 @@ the whole group stays. **Move all** is the only way to move a whole group.
 To apply, tick the tabs you want next to **Apply Moves** (all start unticked,
 and clear again afterward). Scan and Apply applies only Brackets.
 
+Click a frame to enlarge it, and again for full size. Arrow keys or buttons step
+through its group, K ticks "keep", Esc closes. Each frame also shows its
+exposure in stops from the group's middle frame.
+
+A scan of many folders carries on past a folder that fails, and lists the
+failures at the end. The summary page leaves out folders with nothing to review.
+
 A set that already has a merged `-HDR` or `-Pano` file shows it in a panel on
 the right. Merged files are never moved.
 

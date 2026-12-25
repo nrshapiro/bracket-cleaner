@@ -166,7 +166,11 @@ def main(argv=None) -> int:
 
         apply_results = []
         for f in decision_folders:
-            r = core.apply_folder(f, args.holding_folder, progress_cb=print, archive_pairs=pairs)
+            try:
+                r = core.apply_folder(f, args.holding_folder, progress_cb=print, archive_pairs=pairs)
+            except Exception as e:
+                print(f"FAILED, continuing: {f}: {type(e).__name__}: {e}", file=sys.stderr)
+                continue
             if r is not None:
                 apply_results.append(r)
 
@@ -190,20 +194,32 @@ def main(argv=None) -> int:
     shoot_folders = core.discover_shoot_folders(folder, args.recurse, args.holding_folder, pairs)
     scan_results = []
     skipped_scan_count = 0
+    failures = []
     for f in shoot_folders:
-        r = core.scan_folder(
-            f, args.gap, args.recoverable_clip, progress_cb=print,
-            skip_slower_than=args.skip_slower_than,
-            long_exposures=args.long_exposures,
-            tiebreak_close_groups=args.tiebreak_close_groups,
-            min_step=args.min_step,
-        )
+        try:
+            r = core.scan_folder(
+                f, args.gap, args.recoverable_clip, progress_cb=print,
+                skip_slower_than=args.skip_slower_than,
+                long_exposures=args.long_exposures,
+                tiebreak_close_groups=args.tiebreak_close_groups,
+                min_step=args.min_step,
+            )
+        except Exception as e:
+            failures.append((f, f"{type(e).__name__}: {e}"))
+            print(f"FAILED, continuing: {f}: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
         if r.skipped:
             skipped_scan_count += 1
         elif r.n_raw:
             scan_results.append(r)
 
+    if failures:
+        print(f"\n{len(failures)} folder(s) FAILED:")
+        for f, msg in failures:
+            print(f"  {f}: {msg}")
     if not scan_results:
+        if failures:
+            return 1
         if skipped_scan_count:
             print(f"\n{skipped_scan_count} folder(s) skipped (marked \"don't process this folder\").")
         else:

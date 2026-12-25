@@ -59,6 +59,7 @@ import csv
 import io
 import json
 import math
+from fractions import Fraction
 import os
 import re
 import shutil
@@ -68,6 +69,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 from typing import Callable, Optional
 
 import cv2
@@ -213,6 +215,7 @@ class Frame:
     clip_lo_pct: float = 0.0
     thumb_rel: str = ""
     large_rel: str = ""     # full-size copy of the preview, for click-to-enlarge
+    large_dropped: bool = False   # that copy was removed: the frame was a single
     preview: object = field(default=None, repr=False, compare=False)    # held only until saved
     action: str = "move"          # "keep" or "move" -- default until scored
     reason: str = ""
@@ -274,6 +277,29 @@ def settings_text(fr) -> str:
     if fr.iso:
         parts.append(f"ISO {fr.iso:g}")
     return " &middot; ".join(parts)
+
+
+def ev_texts(frames) -> list:
+    """Each frame's exposure in stops from the middle one of its group, as
+    "EV +1" or "EV -1/2". Empty strings if the settings are incomplete."""
+    stops = exposure_stops(frames)
+    if stops is None:
+        return [""] * len(frames)
+    middle = sorted(stops)[(len(stops) - 1) // 2]
+    texts = []
+    for v in stops:
+        d = v - middle
+        # Snap to the half or third stop cameras step in.
+        step = min((Fraction(round(d * n), n) for n in (2, 3)), key=lambda f: abs(float(f) - d))
+        whole, rest = divmod(abs(step), 1)
+        number = " ".join(str(x) for x in (whole, rest) if x) or "0"
+        sign = "+" if step > 0 else "\u2212" if step < 0 else ""
+        texts.append(f"EV {sign}{number}")
+    return texts
+
+
+def _settings_line(fr, ev: str) -> str:
+    return " &middot; ".join(t for t in (settings_text(fr), ev) if t)
 
 
 def hold_reason(bset: BracketSet) -> str:
@@ -1207,6 +1233,23 @@ def _merged_thumbs(path: Path, thumbs_dir: Path) -> tuple:
     return tuple(f"{THUMBS_DIR_NAME}/{n}" for n in names)
 
 
+def _keep_large_previews_for(shown, singles, thumbs_dir: Path) -> None:
+    """Full-size previews are megabytes each, so keep them only for frames that
+    can be enlarged in the report."""
+    for fr in singles:
+        (thumbs_dir / f"{fr.path.stem}{LARGE_SUFFIX}{THUMB_EXT}").unlink(missing_ok=True)
+        fr.large_dropped = fr.large_dropped or bool(fr.large_rel)
+        fr.large_rel = ""
+    for fr in shown:
+        if fr.large_dropped:    # was a single on an earlier scan
+            scored = score_frame(fr.path)
+            if isinstance(scored, tuple) and scored[0].preview is not None:
+                name = f"{fr.path.stem}{LARGE_SUFFIX}{THUMB_EXT}"
+                scored[0].preview.save(thumbs_dir / name, format="JPEG", quality=85)
+                fr.large_rel = f"{THUMBS_DIR_NAME}/{name}"
+                fr.large_dropped = False
+
+
 def _set_exposure(fr: Frame, exif: Optional[dict]) -> None:
     """Copy the camera settings read from a file onto its frame. A value
     that couldn't be read leaves the frame's as it was."""
@@ -1330,6 +1373,7 @@ def scan_folder(
                 capture_time=cached.get("capture_time"),
                 width=cached.get("width"),
                 height=cached.get("height"),
+                large_dropped=cached.get("large_dropped", False),
             )
             _set_exposure(fr, exif_map.get(p.name))
             fr.thumb_rel = f"{THUMBS_DIR_NAME}/{thumb_name}"
@@ -1428,6 +1472,10 @@ def scan_folder(
 
     for fr in singles:
         fr.action = "keep"
+
+    _keep_large_previews_for(
+        [fr for s in bracket_sets for fr in s.frames] + [fr for b in excluded_bursts for fr in b.frames],
+        singles, thumbs_dir)
 
     result.bracket_sets = bracket_sets
     result.singles = singles
@@ -1647,40 +1695,114 @@ REPORT_SCRIPT = """
   try { startTab = sessionStorage.getItem('bracketTab'); } catch (e) {}
   showTab(startTab || 'brackets');
 
-  // Click a thumbnail to fit it to the screen, click the picture again for
-  // full size (scroll to look around). Click outside it, or Esc, to close.
-  let overlay = null;
-  function closeOverlay() {
-    if (overlay) { overlay.remove(); overlay = null; }
+  // Click a thumbnail to enlarge it, click the picture again for full size.
+  // Arrows (buttons or keys) step through the same group, K ticks "keep",
+  // Esc or a click outside the picture closes.
+  let viewer = null;
+  function closeViewer() {
+    if (viewer) { viewer.overlay.remove(); viewer = null; }
   }
+
+  function element(tag, css, text) {
+    const el = document.createElement(tag);
+    el.style.cssText = css;
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  function openViewer(img) {
+    closeViewer();
+    const group = img.closest('.group');
+    const images = Array.from((group || document).querySelectorAll('.frame img'));
+    const overlay = element('div', 'position:fixed;inset:0;background:rgba(0,0,0,.94);z-index:10;'
+      + 'display:flex;flex-direction:column;');
+    overlay.className = 'viewer';
+    const scroller = element('div', 'flex:1;min-height:0;overflow:auto;display:flex;cursor:zoom-out');
+    const big = element('img', '');
+    const bar = element('div', 'display:flex;gap:1em;align-items:center;justify-content:center;padding:.5em');
+    const button = 'font-size:1.6em;padding:.1em .9em;cursor:pointer';
+    const prev = element('button', button, '\\u2190');
+    const next = element('button', button, '\\u2192');
+    const caption = element('div', 'min-width:24em;text-align:center');
+    const keep = element('button', 'padding:.4em 1em;cursor:pointer');
+    bar.append(prev, caption, keep, next);
+    scroller.appendChild(big);
+    overlay.append(scroller, bar);
+    document.body.appendChild(overlay);
+    viewer = { overlay: overlay, index: images.indexOf(img), full: false, wanted: 0 };
+
+    function size() {
+      big.style.cssText = viewer.full
+        ? 'margin:auto;max-width:none;flex:none;align-self:flex-start;cursor:zoom-out'
+        : 'margin:auto;max-height:100%;max-width:100%;object-fit:contain;min-height:0;cursor:zoom-in';
+    }
+    function describe() {
+      const frame = images[viewer.index].closest('.frame');
+      const text = function (sel) { const el = frame.querySelector(sel); return el ? el.textContent : ''; };
+      const cb = frame.querySelector('.keep-box');
+      caption.textContent = [(viewer.index + 1) + ' of ' + images.length, text('.name'),
+        text('.settings'), cb ? text('.label') : 'merged file'].filter(Boolean).join('  \\u00b7  ');
+      keep.hidden = !cb;
+      if (cb) keep.textContent = (cb.checked ? '\\u2611' : '\\u2610') + ' keep (K)';
+    }
+    // The picture on screen stays until the next one has loaded, and at full
+    // size the same spot stays in view.
+    function show(index) {
+      const count = images.length;
+      index = (index + count) % count;
+      const ticket = ++viewer.wanted;
+      const src = images[index].dataset.large || images[index].src;
+      const loader = new Image();
+      loader.onload = loader.onerror = function () {
+        if (!viewer || ticket !== viewer.wanted) return;
+        const left = scroller.scrollLeft, top = scroller.scrollTop;
+        viewer.index = index;
+        big.src = src;
+        const restore = function () { scroller.scrollLeft = left; scroller.scrollTop = top; };
+        restore();
+        big.onload = restore;
+        describe();
+      };
+      loader.src = src;
+    }
+    function toggleKeep() {
+      const cb = images[viewer.index].closest('.frame').querySelector('.keep-box');
+      if (cb) { cb.click(); describe(); }
+    }
+
+    big.addEventListener('click', function (e) {
+      e.stopPropagation();
+      const x = e.offsetX / big.clientWidth, y = e.offsetY / big.clientHeight;
+      viewer.full = !viewer.full;
+      size();
+      if (viewer.full) {
+        scroller.scrollLeft = x * big.clientWidth - scroller.clientWidth / 2;
+        scroller.scrollTop = y * big.clientHeight - scroller.clientHeight / 2;
+      }
+    });
+    scroller.addEventListener('click', closeViewer);
+    prev.addEventListener('click', function () { show(viewer.index - 1); });
+    next.addEventListener('click', function () { show(viewer.index + 1); });
+    keep.addEventListener('click', toggleKeep);
+    viewer.key = function (e) {
+      if (e.key === 'Escape') closeViewer();
+      else if (e.key === 'ArrowLeft') show(viewer.index - 1);
+      else if (e.key === 'ArrowRight') show(viewer.index + 1);
+      else if (e.key === 'k' || e.key === 'K') toggleKeep();
+      else return;
+      e.preventDefault();
+    };
+    size();
+    big.src = img.dataset.large || img.src;
+    describe();
+  }
+
   document.querySelectorAll('.frame img').forEach(function (img) {
     img.style.cursor = 'zoom-in';
-    img.addEventListener('click', function () {
-      overlay = document.createElement('div');
-      overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;'
-        + 'overflow:auto;z-index:10;cursor:zoom-out';
-      const big = document.createElement('img');
-      const fitted = 'margin:auto;max-height:95vh;max-width:95vw;cursor:zoom-in';
-      big.src = img.dataset.large || img.src;
-      big.style.cssText = fitted;
-      let full = false;
-      big.addEventListener('click', function (e) {
-        e.stopPropagation();
-        const x = e.offsetX / big.clientWidth, y = e.offsetY / big.clientHeight;
-        full = !full;
-        big.style.cssText = full ? 'margin:auto;max-width:none;flex:none;align-self:flex-start;cursor:zoom-out' : fitted;
-        if (full) {
-          overlay.scrollLeft = x * big.clientWidth - overlay.clientWidth / 2;
-          overlay.scrollTop = y * big.clientHeight - overlay.clientHeight / 2;
-        }
-      });
-      overlay.appendChild(big);
-      overlay.addEventListener('click', closeOverlay);
-      document.body.appendChild(overlay);
-    });
+    img.addEventListener('click', function () { openViewer(img); });
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') closeOverlay();
+    if (viewer && !e.ctrlKey && !e.metaKey && !e.altKey) viewer.key(e);
   });
   const skipCbInit = document.getElementById('skip-folder-checkbox');
   if (skipCbInit) skipCbInit.addEventListener('change', recompute);
@@ -1833,7 +1955,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
         })
 
         thumbs_html = ""
-        for fr in bset.frames:
+        for fr, ev in zip(bset.frames, ev_texts(bset.frames)):
             border = "#2e7d32" if fr.action == "keep" else "#999"
             label = "KEEP" if fr.action == "keep" else "move \u2192 holding"
             if bset.held:
@@ -1847,8 +1969,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             <div class="frame">
               <img src="{fr.thumb_rel}" data-large="{fr.large_rel}" style="border:4px solid {border}">
               <div class="label" style="color:{border}">{label}</div>
-              <div class="meta">{fr.path.name}<br>
-                {settings_text(fr)}<br>
+              <div class="meta"><span class="name">{fr.path.name}</span><br>
+                <span class="settings">{_settings_line(fr, ev)}</span><br>
                 clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
                 brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}{orientation_note}
               </div>
@@ -1867,7 +1989,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             '<div class="frame">'
             + (f'<img src="{thumb}" data-large="{large}">' if thumb
                else '<div class="meta">(no preview could be read)</div>')
-            + f'<div class="meta">{name}</div></div>'
+            + f'<div class="meta"><span class="name">{name}</span></div></div>'
             for name, thumb, large in bset.merged_views
         )
         merged_panel = (
@@ -1948,7 +2070,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 ],
             })
             thumbs_html = ""
-            for fr in burst.frames:
+            for fr, ev in zip(burst.frames, ev_texts(burst.frames)):
                 is_keeper = fr.path.name == burst.suggested
                 border = "#2e7d32" if is_keeper else "#888"
                 label = "suggested" if is_keeper else "stays"
@@ -1956,8 +2078,8 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
                 <div class="frame">
                   <img src="{fr.thumb_rel}" data-large="{fr.large_rel}" style="border:4px solid {border}">
                   <div class="label" style="color:{border}">{label}</div>
-                  <div class="meta">{fr.path.name}<br>
-                    {settings_text(fr)}<br>
+                  <div class="meta"><span class="name">{fr.path.name}</span><br>
+                    <span class="settings">{_settings_line(fr, ev)}</span><br>
                     clip-hi {fr.clip_hi_pct:.1f}% &middot; clip-lo {fr.clip_lo_pct:.1f}%<br>
                     brightness {fr.mean_brightness:.0f} &middot; sharpness {fr.sharpness:.0f}
                   </div>
@@ -2017,6 +2139,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "height": fr.height,
             "content_hash": fr.content_hash,
             "has_large": bool(fr.large_rel),
+            "large_dropped": fr.large_dropped,
         }
         for fr in all_scored_frames
     }
@@ -2137,13 +2260,16 @@ def write_index(root: Path, scan_results: list) -> Optional[Path]:
     # below raise ValueError the moment the resolved target happens to be
     # on a different drive letter than the unresolved junction mount point.
     root = root.resolve()
-    with_sets = [r for r in scan_results if r.n_raw > 0]
-    if len(with_sets) < 2:
+    scanned = [r for r in scan_results if r.n_raw > 0]
+    if len(scanned) < 2:
         return None
+    with_sets = [r for r in scanned if r.bracket_sets or r.excluded_bursts]
+    n_left_out = len(scanned) - len(with_sets)
+    left_out = f" {n_left_out} folder(s) with nothing to review are not listed." if n_left_out else ""
 
     rows = []
     for r in sorted(with_sets, key=lambda r: str(r.folder)):
-        rel = os.path.relpath(r.html_path, root)
+        rel = quote(Path(os.path.relpath(r.html_path, root)).as_posix())
         hard = f' &middot; <b style="color:#e57373">{r.n_hard} hard</b>' if r.n_hard else ""
         excluded = (
             f' &middot; <b style="color:#c9a227">{len(r.excluded_bursts)} pano/burst</b>'
@@ -2165,7 +2291,7 @@ a {{ color: #80cbc4; }}
 </style></head>
 <body>
 <h1>Bracket cleanup &mdash; {root}</h1>
-<p>{len(with_sets)} folder(s) with bracket activity.</p>
+<p>{len(with_sets)} folder(s) with groups to review.{left_out}</p>
 <table>
 <tr><th>Folder</th><th>Bracket sets</th><th>Singles</th><th>Proposed moves</th></tr>
 {''.join(rows)}
@@ -2265,10 +2391,13 @@ def count_marked(folders) -> dict:
     counts = dict.fromkeys(APPLY_PARTS, 0)
     for folder in folders:
         path = Path(folder) / DECISIONS_JSON_NAME
-        if path.exists():
-            for part, fr in _marked_frames(json.loads(path.read_text(encoding="utf-8"))):
-                if (Path(folder) / fr["path"]).exists():
-                    counts[part] += 1
+        try:
+            marked = list(_marked_frames(json.loads(path.read_text(encoding="utf-8"))))
+        except (OSError, ValueError, KeyError):
+            continue    # none yet, or unreadable: applying reports that
+        for part, fr in marked:
+            if (Path(folder) / fr["path"]).exists():
+                counts[part] += 1
     return counts
 
 

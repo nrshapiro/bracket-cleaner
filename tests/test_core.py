@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from bracket_cleaner import core
+from bracket_cleaner import core, cli
 
 
 def make_frame(path, mtime, brightness, clip_hi=0.0, clip_lo=0.0, sharpness=10.0, size_bytes=0,
@@ -1114,8 +1114,10 @@ def test_write_index_links_each_folders_report(tmp_path):
     (sub_b / core.REPORT_HTML_NAME).write_text("b", encoding="utf-8")
 
     results = [
-        core.ScanResult(folder=sub_a, n_raw=2, html_path=sub_a / core.REPORT_HTML_NAME),
-        core.ScanResult(folder=sub_b, n_raw=3, html_path=sub_b / core.REPORT_HTML_NAME),
+        core.ScanResult(folder=sub_a, n_raw=2, html_path=sub_a / core.REPORT_HTML_NAME,
+                        bracket_sets=[core.BracketSet(index=1, frames=[])]),
+        core.ScanResult(folder=sub_b, n_raw=3, html_path=sub_b / core.REPORT_HTML_NAME,
+                        bracket_sets=[core.BracketSet(index=1, frames=[])]),
     ]
     index_path = core.write_index(root, results)
 
@@ -1873,6 +1875,7 @@ def test_long_exposure_modes_and_blurred_pick_is_held(tmp_path, monkeypatch):
 
 def test_rescan_keeps_the_large_preview(tmp_path, monkeypatch):
     touch(tmp_path / "a.raf")
+    touch(tmp_path / "b.raf")    # a pair, so both can be enlarged
     calls = []
 
     def fake(p, **k):
@@ -1888,10 +1891,10 @@ def test_rescan_keeps_the_large_preview(tmp_path, monkeypatch):
     large = tmp_path / core.THUMBS_DIR_NAME / "a.large.thumb"
     assert large.exists()
     core.scan_folder(tmp_path)
-    assert len(calls) == 1
+    assert len(calls) == 2
     large.unlink()
     core.scan_folder(tmp_path)
-    assert len(calls) == 2 and large.exists()
+    assert len(calls) == 3 and large.exists()
 
 
 def test_apply_and_count_by_tab(tmp_path):
@@ -1972,3 +1975,66 @@ def test_quoted_exif_numbers_are_still_read(tmp_path, monkeypatch):
     values = core._run_exiftool("exiftool", [tmp_path / "a.crw"])["a.crw"]
     assert values["exposure_time"] == pytest.approx(1 / 107.6, rel=0.01)
     assert values["f_number"] == 8 and values["focal_length_mm"] is None
+
+
+def test_large_preview_is_kept_only_for_grouped_frames(tmp_path, monkeypatch):
+    touch(tmp_path / "a.raf")
+    times = {"a.raf": 0, "b.raf": 1}
+
+    def fake(p, **k):
+        fr = make_frame(p, mtime=times[p.name], brightness=100)
+        fr.size_bytes, fr.mtime = p.stat().st_size, p.stat().st_mtime
+        fr.width, fr.height, fr.preview = 60, 40, core.Image.new("RGB", (60, 40))
+        return fr, core.Image.new("RGB", (6, 4))
+
+    monkeypatch.setattr(core, "score_frame", fake)
+    monkeypatch.setattr(core, "read_exif_batch", lambda paths: {})
+    large = tmp_path / core.THUMBS_DIR_NAME / "a.large.thumb"
+    core.scan_folder(tmp_path)
+    assert not large.exists()    # a single frame can't be enlarged
+    touch(tmp_path / "b.raf")    # now it has a neighbour
+    core.scan_folder(tmp_path)
+    assert large.exists()
+
+
+def test_ev_texts_are_stops_from_the_middle_frame():
+    def frame(t):
+        fr = make_frame(core.Path("x.raf"), mtime=0, brightness=100)
+        fr.exposure_time, fr.f_number, fr.iso = t, 8.0, 100.0
+        return fr
+
+    assert core.ev_texts([frame(1 / 125), frame(1 / 250), frame(1 / 60)]) == ["EV 0", "EV \u22121", "EV +1"]
+    halves = [frame(1 / 100), frame(1 / 100 / 2 ** 0.5), frame(1 / 100 * 2 ** 1.5)]
+    assert core.ev_texts(halves) == ["EV 0", "EV \u22121/2", "EV +1 1/2"]
+    assert core.ev_texts([frame(None), frame(1 / 60)]) == ["", ""]
+
+
+def test_index_leaves_out_folders_with_nothing_to_review(tmp_path):
+    results = []
+    for name, sets in (("has #1", 1), ("none", 0)):
+        d = tmp_path / name
+        d.mkdir()
+        results.append(core.ScanResult(
+            folder=d, n_raw=3, html_path=d / core.REPORT_HTML_NAME,
+            bracket_sets=[core.BracketSet(index=1, frames=[])] * sets))
+    html = core.write_index(tmp_path, results).read_text(encoding="utf-8")
+    assert 'href="has%20%231/' in html
+    assert "none/" not in html and "1 folder(s) with nothing to review" in html
+
+
+def test_one_bad_folder_does_not_stop_the_run(tmp_path, monkeypatch, capsys):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        touch(tmp_path / name / "x.raf")
+    seen = []
+
+    def fake_scan(folder, *a, **k):
+        seen.append(folder.name)
+        if folder.name == "a":
+            raise PermissionError("locked")
+        return core.ScanResult(folder=folder)
+
+    monkeypatch.setattr(core, "scan_folder", fake_scan)
+    cli.main([str(tmp_path), "--recurse"])
+    out = capsys.readouterr()
+    assert seen == ["a", "b"] and "1 folder(s) FAILED" in out.out
