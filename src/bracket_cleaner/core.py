@@ -1676,7 +1676,7 @@ REPORT_SCRIPT = """
     return bytes + ' B';
   }
 
-  const groups = Array.from(document.querySelectorAll('.group'));
+  const groups = Array.from(document.querySelectorAll('.group:not([data-done])'));
 
   function boxes(group) { return Array.from(group.querySelectorAll('.keep-box')); }
 
@@ -2390,7 +2390,109 @@ def write_index(root: Path, scan_results: list) -> Optional[Path]:
             f'<td>{r.n_move} to move{hard}{excluded}</td></tr>'
         )
 
-    html = f"""<!DOCTYPE html>
+    html = _index_page(
+        root, f"{len(with_sets)} folder(s) with groups to review.{left_out}",
+        "<table>\n<tr><th>Folder</th><th>Bracket sets</th><th>Singles</th><th>Proposed moves</th></tr>\n"
+        + "".join(rows) + "\n</table>")
+
+    index_path = root / INDEX_HTML_NAME
+    index_path.write_text(html, encoding="utf-8")
+    return index_path
+
+
+def _group_done(folder: Path, record: dict, kind: str) -> bool:
+    """Whether nothing is left to do for one saved group: what was marked to
+    move has gone, or the decision was to keep it all."""
+    frames = record.get("frames", [])
+    present = {f.get("path"): (folder / f.get("path", "")).exists() for f in frames}
+    if kind == "burst" and record.get("resolution") != "archive_best":
+        return False    # undecided
+    if any(f.get("action") == "move" and present[f.get("path")] for f in frames):
+        return False
+    # A held set with everything still there and kept has not been looked at.
+    return not (kind == "set" and record.get("held") and all(present.values())
+                and all(f.get("action") == "keep" for f in frames))
+
+
+_GROUP_TAG = re.compile(r'(<div class="bracket-set group" data-kind="(set|burst)" data-index="(\d+)")'
+                        r'(?: style="display:none" data-done="1")?')
+_DONE_NOTE = re.compile(r'<p class="done-note">.*?</p>')
+
+
+def _hide_done_groups(folder: Path, done: set, open_counts: dict) -> None:
+    """Edit a folder's report in place so that finished groups don't show.
+    Reversible: a group whose files come back shows again."""
+    path = folder / REPORT_HTML_NAME
+    try:
+        old = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    html = _GROUP_TAG.sub(
+        lambda m: m.group(1) + (' style="display:none" data-done="1"'
+                                if (m.group(2), int(m.group(3))) in done else ""), old)
+    # Reports written before 1.17.0 count every group on the page.
+    html = html.replace("Array.from(document.querySelectorAll('.group'));",
+                        "Array.from(document.querySelectorAll('.group:not([data-done])'));")
+    for part, count in open_counts.items():
+        html = re.sub(rf'(data-tab="{part}">[^<(]*\()\d+(\))', rf'\g<1>{count}\g<2>', html)
+    html = _DONE_NOTE.sub("", html)
+    if done:
+        note = f'<p class="done-note">{len(done)} finished group(s) are hidden.</p>'
+        html = html.replace('<div class="tabs">', note + '<div class="tabs">', 1)
+    if html != old:
+        path.write_text(html, encoding="utf-8")
+
+
+def refresh_reports(root: Path, folders) -> None:
+    """Bring the reports up to date with what has been moved: hide finished
+    groups and list only the folders that still have something to do."""
+    root = Path(root).resolve()
+    rows, finished, empty = [], 0, 0
+    for folder in sorted((Path(f) for f in folders), key=str):
+        try:
+            data = json.loads((folder / DECISIONS_JSON_NAME).read_text(encoding="utf-8"))
+            if data.get("skip_folder"):
+                continue
+            groups = ([("set", s["set"], "your_call" if s.get("held") else "brackets", s)
+                       for s in data.get("sets", [])]
+                      + [("burst", b["burst"], "panos", b) for b in data.get("excluded_bursts", [])])
+            done = {(kind, n) for kind, n, _, rec in groups if _group_done(folder, rec, kind)}
+        except (OSError, ValueError, KeyError, TypeError):
+            continue    # unreadable: applying or rescanning reports it
+        counts = dict.fromkeys(APPLY_PARTS, 0)
+        for kind, n, part, _ in groups:
+            counts[part] += (kind, n) not in done
+        _hide_done_groups(folder, done, counts)
+        if any(counts.values()):
+            rows.append((folder, counts))
+        elif groups:
+            finished += 1
+        else:
+            empty += 1
+
+    index_path = root / INDEX_HTML_NAME
+    if not index_path.exists():
+        return
+    cells = []
+    for folder, counts in rows:
+        try:
+            name = folder.resolve().relative_to(root)
+        except ValueError:
+            continue
+        rel = quote((name / REPORT_HTML_NAME).as_posix())
+        cells.append(f'<tr><td><a href="{rel}">{name}</a></td>'
+                     + "".join(f"<td>{counts[p] or ''}</td>" for p in APPLY_PARTS) + "</tr>")
+    total = len(cells) + finished
+    summary = f"{finished} of {total} folder(s) finished."
+    if empty:
+        summary += f" {empty} folder(s) with nothing to review are not listed."
+    table = ('<table><tr><th>Folder</th><th>Brackets</th><th>Your call</th><th>Panos and bursts</th></tr>'
+             + "".join(cells) + "</table>") if cells else "<p>Nothing left to do.</p>"
+    index_path.write_text(_index_page(root, summary, table), encoding="utf-8")
+
+
+def _index_page(root: Path, summary: str, body: str) -> str:
+    return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Bracket cleanup -- all folders</title>
 <style>
 body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background:#111; color:#eee; margin:2em; }}
@@ -2400,16 +2502,9 @@ a {{ color: #80cbc4; }}
 </style></head>
 <body>
 <h1>Bracket cleanup &mdash; {root}</h1>
-<p>{len(with_sets)} folder(s) with groups to review.{left_out}</p>
-<table>
-<tr><th>Folder</th><th>Bracket sets</th><th>Singles</th><th>Proposed moves</th></tr>
-{''.join(rows)}
-</table>
+<p>{summary}</p>
+{body}
 </body></html>"""
-
-    index_path = root / INDEX_HTML_NAME
-    index_path.write_text(html, encoding="utf-8")
-    return index_path
 
 
 # Sidecar-file extensions that travel with a RAW frame when it's moved

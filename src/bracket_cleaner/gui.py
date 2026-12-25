@@ -184,6 +184,10 @@ class ApplyWorker(QObject):
                 if r is not None:
                     results.append(r)
             log_path = core.write_apply_log_csv(self.folder, results)
+            try:
+                core.refresh_reports(self.folder, decision_folders)
+            except OSError as e:
+                self.progress.emit(f"Could not update the reports: {e}")
             self.finished.emit(results, log_path)
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -648,6 +652,13 @@ class MainWindow(QMainWindow):
         if not (path and path.exists()):
             return
         root = self._scan_root
+        if root is not None and root.is_dir():
+            try:    # picks up moves made earlier, or dragged back
+                core.refresh_reports(root, core.discover_decision_folders(
+                    root, path.name == core.INDEX_HTML_NAME, self.holding_edit.text().strip(),
+                    self._archive_pairs() or ()))
+            except (OSError, ValueError) as e:
+                self.log.append(f"Could not update the report: {e}")
         if root is None or not root.is_dir():
             # Shouldn't normally happen (root is set right before any
             # scan that could produce a report) -- fall back to a plain

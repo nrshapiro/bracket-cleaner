@@ -2114,3 +2114,40 @@ def test_report_links_each_group_to_lightroom(tmp_path, monkeypatch):
     html = core.scan_folder(folder).html_path.read_text(encoding="utf-8")
     assert "lightroom://com.nrs.showinlrc/show?d=" in html
     assert "Point%20Reyes%20%26%20more&amp;n=s0_0.raf&amp;n=s0_1.raf&amp;n=s0_2.raf" in html
+
+
+def test_reports_hide_what_has_been_moved(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder, clips in ((a, (0, 0, 0)), (b, (3, 8, 20))):    # b's set is held
+        folder.mkdir()
+        _sweeps(folder, monkeypatch, [clips], start=(0,))
+        result = core.scan_folder(folder)
+    # A report from before 1.17.0 used the old selector.
+    page = a / core.REPORT_HTML_NAME
+    page.write_text(page.read_text(encoding="utf-8").replace(".group:not([data-done])", ".group"),
+                    encoding="utf-8")
+    results = []
+    for folder, clips in ((a, (0, 0, 0)), (b, (3, 8, 20))):
+        _sweeps(folder, monkeypatch, [clips], start=(0,))
+        results.append(core.scan_folder(folder))
+    core.write_index(tmp_path, results)
+
+    core.refresh_reports(tmp_path, [a, b])    # nothing moved yet
+    index = tmp_path / core.INDEX_HTML_NAME
+    assert 'href="a/' in index.read_text(encoding="utf-8")
+    assert 'data-done="1"' not in page.read_text(encoding="utf-8")
+
+    moved = core.apply_folder(a, core.DEFAULT_HOLDING_FOLDER)
+    assert moved.moved == 2
+    core.refresh_reports(tmp_path, [a, b])
+    html = page.read_text(encoding="utf-8")
+    assert 'data-done="1"' in html and "Brackets (0)" in html and ".group:not([data-done])" in html
+    text = index.read_text(encoding="utf-8")
+    assert 'href="a/' not in text and 'href="b/' in text and "1 of 2 folder(s) finished" in text
+
+    for f in (a / core.DEFAULT_HOLDING_FOLDER).iterdir():    # undo by dragging back
+        f.rename(a / f.name)
+    core.refresh_reports(tmp_path, [a, b])
+    html = page.read_text(encoding="utf-8")
+    assert 'data-done="1"' not in html and "Brackets (1)" in html and "done-note" not in html
+    assert 'href="a/' in index.read_text(encoding="utf-8")

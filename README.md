@@ -339,6 +339,10 @@ Each group has a "Show in Lightroom" link. To use it, add
 `lightroom/ShowInLightroom.lrplugin` in Lightroom Classic's Plug-in Manager and
 keep Lightroom Classic open.
 
+After Apply Moves, and whenever you open a report, finished groups are hidden
+and the summary page lists only folders that still have something to do. A set
+is finished once its files have moved, or once you chose to keep all of it.
+
 A scan of many folders carries on past a folder that fails, and lists the
 failures at the end. The summary page leaves out folders with nothing to review.
 

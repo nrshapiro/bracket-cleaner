@@ -187,6 +187,7 @@ def main(argv=None) -> int:
                 for p, msg in r.errors:
                     print(f"  {p}: {msg}")
         log_path = core.write_apply_log_csv(folder, apply_results)
+        core.refresh_reports(folder, decision_folders)
         if log_path:
             print(f"Log saved to: {log_path}")
         return 0
