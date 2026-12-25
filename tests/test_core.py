@@ -2151,3 +2151,60 @@ def test_reports_hide_what_has_been_moved(tmp_path, monkeypatch):
     html = page.read_text(encoding="utf-8")
     assert 'data-done="1"' not in html and "Brackets (1)" in html and "done-note" not in html
     assert 'href="a/' in index.read_text(encoding="utf-8")
+
+
+def test_frames_kept_from_moved_sets_are_not_grouped_again(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 0)] * 4, start=(0, 3, 6, 9))
+    core.scan_folder(tmp_path)
+    assert core.apply_folder(tmp_path, core.DEFAULT_HOLDING_FOLDER).moved == 8
+    for _ in range(2):    # still remembered on the scan after next
+        again = core.scan_folder(tmp_path)
+        assert not again.bracket_sets and not again.excluded_bursts
+        assert len(again.settled) == 4
+
+
+def test_repeated_exposures_are_split_from_the_next_bracket(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 0)] * 4, start=(0, 3, 6, 9))
+    for i in range(3):
+        for j in (0, 2):
+            (tmp_path / f"s{i}_{j}.raf").unlink()
+    result = core.scan_folder(tmp_path)
+    assert [sorted(f.path.name for f in s.frames) for s in result.bracket_sets] == [
+        ["s3_0.raf", "s3_1.raf", "s3_2.raf"]]
+
+
+def test_set_with_a_repeated_exposure_is_held(tmp_path):
+    frames = [make_frame(tmp_path / f"{n}.raf", mtime=n, brightness=b) for n, b in enumerate((40, 80, 80))]
+    for fr, t in zip(frames, (1 / 500, 1 / 160, 1 / 160)):
+        fr.exposure_time, fr.f_number, fr.iso = t, 11.0, 160.0
+    bset = core.BracketSet(index=1, frames=frames, close_exposure=False, spread_ratio=2.0)
+    core._set_pick(bset, frames[0], 1.0)
+    assert "share an exposure" in core.hold_reason(bset)
+
+
+def test_infinite_numbers_never_reach_the_page():
+    assert core.json_safe({"a": [float("inf"), float("nan"), 1.5]}) == {"a": [None, None, 1.5]}
+
+
+def test_keep_suggested_ticks_untouched_sets_and_can_be_undone(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(20, 20, 20)], start=(0,))    # over the limit: held
+    result = core.scan_folder(tmp_path)
+    assert result.bracket_sets[0].held
+
+    def actions():
+        data = json.loads(result.json_path.read_text(encoding="utf-8"))
+        return [f["action"] for f in data["sets"][0]["frames"]]
+
+    assert core.keep_suggested([tmp_path]) == (1, 1)
+    assert sorted(actions()) == ["keep", "move", "move"]
+    assert core.keep_suggested([tmp_path]) == (0, 0)
+    assert core.keep_suggested([tmp_path], undo=True) == (1, 1)
+    assert actions() == ["keep"] * 3
+
+
+def test_old_report_gets_the_current_script(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(0, 0, 0)], start=(0,))
+    result = core.scan_folder(tmp_path)
+    html = result.html_path.read_text(encoding="utf-8")
+    old = html.replace("keep-all-suggested", "gone")
+    assert "keep-all-suggested" in core._current_script(old)

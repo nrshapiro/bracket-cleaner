@@ -74,6 +74,17 @@ def make_handler(root: Path):
             if parsed.path == "/__save__":
                 self._handle_save(parsed)
                 return
+            # The custom header keeps other web pages from calling this.
+            if parsed.path == "/__keep_suggested__" and self.headers.get("X-Bracket-Cleaner"):
+                undo = parse_qs(parsed.query).get("undo", ["0"])[0] == "1"
+                try:
+                    folders = core.discover_decision_folders(root, True)
+                    sets, changed = core.keep_suggested(folders, undo)
+                except Exception as e:
+                    self._json_response(400, {"error": str(e)})
+                    return
+                self._json_response(200, {"sets": sets, "folders": changed})
+                return
             self.send_error(404)
 
         def _json_response(self, status: int, payload: dict):
@@ -88,7 +99,8 @@ def make_handler(root: Path):
             rel = parse_qs(parsed.query).get("rel", [""])[0]
             try:
                 folder = _safe_resolve(root, rel)
-                text = (folder / core.DECISIONS_JSON_NAME).read_text(encoding="utf-8")
+                text = json.dumps(core.json_safe(json.loads(
+                    (folder / core.DECISIONS_JSON_NAME).read_text(encoding="utf-8"))))
             except Exception as e:
                 self._json_response(404, {"error": str(e)})
                 return

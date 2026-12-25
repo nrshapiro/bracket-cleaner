@@ -239,6 +239,7 @@ class BracketSet:
     index: int
     frames: list = field(default_factory=list)
     merged_file: Optional[Path] = None
+    repeats: bool = False       # two frames share an exposure setting
     over_limit: bool = False    # even the pick clips more than the limit
     run_note: str = ""          # set when part of a bracketed panorama run
     merged_views: list = field(default_factory=list)  # (name, thumb_rel, large_rel)
@@ -313,6 +314,7 @@ def _set_pick(bset: BracketSet, keeper: Frame, clip_limit: float) -> None:
     for fr in bset.frames:
         fr.action = "keep" if fr is keeper else "move"
     bset.suggested = keeper.path.name
+    bset.repeats = _repeats_a_setting(bset.frames)
     bset.over_limit = keeper.clip_hi_pct > clip_limit
     bset.sharper_darker = darker_frame_is_sharper(bset.frames, keeper)
     brightest = max(fr.mean_brightness for fr in bset.frames)
@@ -372,6 +374,8 @@ def match_panorama_runs(bracket_sets, clip_limit: float) -> None:
 
 def hold_reason(bset: BracketSet) -> str:
     """Why a set should not be moved without review, or "" if it can be."""
+    if bset.repeats:
+        return "Several frames share an exposure, so this may include panorama frames."
     if bset.needs_merge and not bset.merged_file:
         return "High dynamic range: you may want the other exposures for a merge."
     if bset.over_limit:
@@ -435,6 +439,8 @@ class ScanResult:
     skipped: bool = False
     n_slow_series: int = 0    # series left alone for their long shutter speeds
     n_fast_series: int = 0    # series left alone by a long-exposures-only scan
+    # Frames kept from a group whose others were moved: name -> moved names.
+    settled: dict = field(default_factory=dict)
 
     @property
     def n_hard(self) -> int:
@@ -993,6 +999,22 @@ def is_slow_series(frames, slower_than: float) -> bool:
     return bool(slower_than > 0 and times and max(times) > slower_than * 1.001)
 
 
+def _repeats_a_setting(frames) -> bool:
+    stops = exposure_stops(frames)
+    return stops is not None and count_exposures(stops) < len(frames)
+
+
+def _split_off_repeats(frames, min_step: float) -> list:
+    """A bracket never repeats a setting, so frames ahead of one that do are
+    something else: panorama sweeps, or what was kept from earlier brackets."""
+    for i in range(len(frames)):
+        if not _repeats_a_setting(frames[i:]):
+            if i and is_exposure_bracket(frames[i:], min_step):
+                return [frames[:i], frames[i:]]
+            break
+    return [frames]
+
+
 def group_into_sets(raws, gap_seconds: float, min_step: float = DEFAULT_MIN_STEP):
     """Group raw frames into bracket sets by capture-time proximity, then
     split where the next bracket starts (see _new_bracket_starts) or, without
@@ -1045,7 +1067,7 @@ def group_into_sets(raws, gap_seconds: float, min_step: float = DEFAULT_MIN_STEP
             cur.append(fr)
         sub.append(cur)
         sets.extend(sub)
-    return sets
+    return [part for g in sets for part in _split_off_repeats(g, min_step)]
 
 
 def choose_keeper(frames, recoverable_clip_pct: float):
@@ -1501,7 +1523,10 @@ def scan_folder(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         scored = list(executor.map(_score_one, raws))
 
-    groups = group_into_sets(scored, gap_seconds, min_step)
+    settled = _settled_frames(folder, existing or {})
+    result.settled = settled
+    groups = group_into_sets([fr for fr in scored if fr.path.name not in settled], gap_seconds, min_step)
+    groups += [[fr] for fr in scored if fr.path.name in settled]
 
     bracket_sets, singles, excluded_bursts = [], [], []
     set_idx = 0
@@ -1903,6 +1928,33 @@ REPORT_SCRIPT = """
   const skipCbInit = document.getElementById('skip-folder-checkbox');
   if (skipCbInit) skipCbInit.addEventListener('change', recompute);
 
+  const shade = document.createElement('style');
+  shade.textContent = '.tab .bracket-set:nth-child(even of .group:not([data-done])) { background:#292929; }';
+  document.head.appendChild(shade);
+
+  // One button for every untouched "Your call" set. Panoramas are left out:
+  // there every frame is usually wanted.
+  const waiting = groups.filter(function (g) { return g.closest('.tab').dataset.tab === 'your_call'; });
+  const tabBar = document.querySelector('.tabs');
+  if (tabBar && waiting.length) {
+    const all = document.createElement('button');
+    all.type = 'button';
+    all.className = 'tab-btn keep-all-suggested';
+    all.textContent = 'Keep suggested: all Your call';
+    all.style.marginLeft = '2em';
+    all.addEventListener('click', function () {
+      let n = 0;
+      waiting.forEach(function (g) {
+        if (g.dataset.moveAll || boxes(g).some(function (cb) { return cb.checked; })) return;
+        g.querySelector('.group-keep-suggested').click();
+        n += 1;
+      });
+      showTab('your_call');
+      all.textContent = 'Ticked ' + n + ' set(s): review, then Save';
+    });
+    tabBar.appendChild(all);
+  }
+
   function setStatus(text) {
     const el = document.getElementById('save-status');
     if (el) el.textContent = text;
@@ -2032,7 +2084,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
         "resolution exactly as you left it; only frames/groups new since "
         "the last scan get a fresh default."
     ), "sets": [], "excluded_bursts": [], "approx_move_bytes": result.move_bytes,
-        "skip_folder": False, "frame_cache": {}}
+        "skip_folder": False, "frame_cache": {}, "settled": result.settled}
 
     rows_html = []
     held_html = []
@@ -2283,8 +2335,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
     n_excluded = len(result.excluded_bursts)
     # Guard against a filename ever containing a literal "</script>",
     # which would otherwise prematurely close the embedded JSON block.
-    decisions_json = json.dumps(decisions).replace("</script", "<\\/script")
-    report_script = REPORT_SCRIPT.replace("__DECISIONS_JSON__", decisions_json)
+    report_script = _script_for(decisions)
 
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Bracket cleanup report</title>
@@ -2354,7 +2405,7 @@ h1 {{ font-size: 1.4em; }}
 </html>"""
 
     result.html_path.write_text(html, encoding="utf-8")
-    result.json_path.write_text(json.dumps(decisions, indent=2), encoding="utf-8")
+    result.json_path.write_text(json.dumps(json_safe(decisions), indent=2), encoding="utf-8")
 
 
 def write_index(root: Path, scan_results: list) -> Optional[Path]:
@@ -2414,6 +2465,90 @@ def _group_done(folder: Path, record: dict, kind: str) -> bool:
                 and all(f.get("action") == "keep" for f in frames))
 
 
+def _settled_frames(folder: Path, previous: dict) -> dict:
+    """Frames already dealt with: kept from a group whose other frames were
+    moved. Dragging the moved files back undoes this."""
+    settled = dict(previous.get("settled") or {})
+    for kind, key in (("set", "sets"), ("burst", "excluded_bursts")):
+        for record in previous.get(key, []):
+            frames = record.get("frames", [])
+            gone = [f["path"] for f in frames
+                    if f.get("action") == "move" and not (folder / f["path"]).exists()]
+            if gone and _group_done(folder, record, kind):
+                settled.update({f["path"]: gone for f in frames if f["path"] not in gone})
+    return {name: moved for name, moved in settled.items()
+            if (folder / name).exists() and not any((folder / m).exists() for m in moved)}
+
+
+def json_safe(value):
+    """value with infinite and not-a-number floats made None: a browser can't
+    read them, and one stops the whole report page from working."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [json_safe(v) for v in value]
+    return value
+
+
+def _script_for(decisions: dict) -> str:
+    text = json.dumps(json_safe(decisions)).replace("</script", "<\\/script")
+    return REPORT_SCRIPT.replace("__DECISIONS_JSON__", text)
+
+
+_OLD_SCRIPT = re.compile(r'<script type="application/json" id="decisions-data">(.*?)</script>'
+                         r'\s*<script>.*?</script>', re.DOTALL)
+
+
+def _current_script(html: str) -> str:
+    """A report from an earlier version, given today's page script."""
+    if 'class="group-keep-suggested"' not in html:
+        return html    # too old: its controls differ, so a rescan is needed
+    try:
+        return _OLD_SCRIPT.sub(lambda m: _script_for(json.loads(m.group(1))).strip(), html)
+    except ValueError:
+        return html
+
+
+def keep_suggested(folders, undo: bool = False) -> tuple:
+    """Tick the suggestion in every "Your call" set that hasn't been touched,
+    or with undo, clear the ones ticked this way. Nothing is moved.
+    Returns (sets changed, folders changed)."""
+    n_sets = n_folders = 0
+    for folder in map(Path, folders):
+        path = folder / DECISIONS_JSON_NAME
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("skip_folder"):
+                continue
+            changed = 0
+            for record in data.get("sets", []):
+                frames = record.get("frames", [])
+                if not record.get("held") or not all((folder / f["path"]).exists() for f in frames):
+                    continue
+                pick = record.get("suggested")
+                proposal = ["keep" if f["path"] == pick else "move" for f in frames]
+                actions = [f.get("action") for f in frames]
+                if undo:
+                    if not record.pop("bulk", False) or actions != proposal:
+                        continue
+                    new = ["keep"] * len(frames)
+                elif all(a == "keep" for a in actions) and "keep" in proposal:
+                    new, record["bulk"] = proposal, True
+                else:
+                    continue
+                for f, action in zip(frames, new):
+                    f["action"] = action
+                changed += 1
+            if changed:
+                path.write_text(json.dumps(json_safe(data), indent=2), encoding="utf-8")
+                n_sets, n_folders = n_sets + changed, n_folders + 1
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return n_sets, n_folders
+
+
 _GROUP_TAG = re.compile(r'(<div class="bracket-set group" data-kind="(set|burst)" data-index="(\d+)")'
                         r'(?: style="display:none" data-done="1")?')
 _DONE_NOTE = re.compile(r'<p class="done-note">.*?</p>')
@@ -2430,9 +2565,7 @@ def _hide_done_groups(folder: Path, done: set, open_counts: dict) -> None:
     html = _GROUP_TAG.sub(
         lambda m: m.group(1) + (' style="display:none" data-done="1"'
                                 if (m.group(2), int(m.group(3))) in done else ""), old)
-    # Reports written before 1.17.0 count every group on the page.
-    html = html.replace("Array.from(document.querySelectorAll('.group'));",
-                        "Array.from(document.querySelectorAll('.group:not([data-done])'));")
+    html = _current_script(html)
     for part, count in open_counts.items():
         html = re.sub(rf'(data-tab="{part}">[^<(]*\()\d+(\))', rf'\g<1>{count}\g<2>', html)
     html = _DONE_NOTE.sub("", html)
@@ -2491,6 +2624,26 @@ def refresh_reports(root: Path, folders) -> None:
     index_path.write_text(_index_page(root, summary, table), encoding="utf-8")
 
 
+_INDEX_BUTTONS = """<div id="bulk" hidden>
+<p><button type="button" data-undo="0">Keep suggested: all Your call, every folder</button>
+<button type="button" data-undo="1">Undo that</button> <span id="bulk-result"></span></p>
+<p>This only ticks boxes. Nothing moves until you Apply with Your call ticked.</p></div>
+<script>
+if (location.protocol.indexOf('http') === 0) document.getElementById('bulk').hidden = false;
+document.querySelectorAll('#bulk button').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    const out = document.getElementById('bulk-result');
+    out.textContent = 'Working...';
+    fetch('/__keep_suggested__?undo=' + btn.dataset.undo, {method: 'POST', headers: {'X-Bracket-Cleaner': '1'}})
+      .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+      .then(function (d) { out.textContent = (btn.dataset.undo === '1' ? 'Cleared ' : 'Ticked ')
+        + d.sets + ' set(s) in ' + d.folders + ' folder(s).'; })
+      .catch(function () { out.textContent = 'That did not work. Open the page with Open Report.'; });
+  });
+});
+</script>"""
+
+
 def _index_page(root: Path, summary: str, body: str) -> str:
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Bracket cleanup -- all folders</title>
@@ -2499,10 +2652,14 @@ body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background:#111
 table {{ border-collapse: collapse; width: 100%; }}
 td, th {{ padding: .5em 1em; text-align: left; border-bottom: 1px solid #333; }}
 a {{ color: #80cbc4; }}
+tr:nth-child(even) {{ background:#232323; }}
+button {{ margin-right:.6em; padding:.5em 1.2em; font-size:1em; cursor:pointer; background:#333; color:#eee;
+  border:1px solid #555; border-radius:6px; }}
 </style></head>
 <body>
 <h1>Bracket cleanup &mdash; {root}</h1>
 <p>{summary}</p>
+{_INDEX_BUTTONS}
 {body}
 </body></html>"""
 

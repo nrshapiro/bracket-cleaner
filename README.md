@@ -339,6 +339,12 @@ Each group has a "Show in Lightroom" link. To use it, add
 `lightroom/ShowInLightroom.lrplugin` in Lightroom Classic's Plug-in Manager and
 keep Lightroom Classic open.
 
+"Keep suggested: all Your call" (on each report and on the summary page) ticks
+every untouched suggestion for you to review. It moves nothing.
+
+A set in which two frames share an exposure is always held, and frames kept from
+a group you have applied are not grouped again.
+
 After Apply Moves, and whenever you open a report, finished groups are hidden
 and the summary page lists only folders that still have something to do. A set
 is finished once its files have moved, or once you chose to keep all of it.
