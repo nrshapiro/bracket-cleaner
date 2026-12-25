@@ -1945,7 +1945,7 @@ REPORT_SCRIPT = """
     all.addEventListener('click', function () {
       let n = 0;
       waiting.forEach(function (g) {
-        if (g.dataset.moveAll || boxes(g).some(function (cb) { return cb.checked; })) return;
+        if (g.textContent.includes('share an exposure') || g.dataset.moveAll || boxes(g).some(function (cb) { return cb.checked; })) return;
         g.querySelector('.group-keep-suggested').click();
         n += 1;
       });
@@ -2106,6 +2106,7 @@ def build_report(result: ScanResult, applying_now: bool = False) -> None:
             "needs_manual_hdr_merge": bset.needs_merge,
             "close_exposure": bset.close_exposure,
             "held": bset.held,
+            "repeats": bset.repeats,
             "suggested": bset.suggested,
             "frames": set_rows,
         })
@@ -2525,7 +2526,7 @@ def keep_suggested(folders, undo: bool = False) -> tuple:
             changed = 0
             for record in data.get("sets", []):
                 frames = record.get("frames", [])
-                if not record.get("held") or not all((folder / f["path"]).exists() for f in frames):
+                if not record.get("held") or record.get("repeats") or not all((folder / f["path"]).exists() for f in frames):
                     continue
                 pick = record.get("suggested")
                 proposal = ["keep" if f["path"] == pick else "move" for f in frames]

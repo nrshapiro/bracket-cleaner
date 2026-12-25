@@ -2208,3 +2208,12 @@ def test_old_report_gets_the_current_script(tmp_path, monkeypatch):
     html = result.html_path.read_text(encoding="utf-8")
     old = html.replace("keep-all-suggested", "gone")
     assert "keep-all-suggested" in core._current_script(old)
+
+
+def test_keep_suggested_leaves_sets_with_repeated_exposures(tmp_path, monkeypatch):
+    _sweeps(tmp_path, monkeypatch, [(20, 20, 20)], start=(0,))
+    result = core.scan_folder(tmp_path)
+    data = json.loads(result.json_path.read_text(encoding="utf-8"))
+    data["sets"][0]["repeats"] = True
+    result.json_path.write_text(json.dumps(data), encoding="utf-8")
+    assert core.keep_suggested([tmp_path]) == (0, 0)

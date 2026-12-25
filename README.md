@@ -340,7 +340,8 @@ Each group has a "Show in Lightroom" link. To use it, add
 keep Lightroom Classic open.
 
 "Keep suggested: all Your call" (on each report and on the summary page) ticks
-every untouched suggestion for you to review. It moves nothing.
+every untouched suggestion for you to review, except sets that may include
+panorama frames. It moves nothing.
 
 A set in which two frames share an exposure is always held, and frames kept from
 a group you have applied are not grouped again.
